@@ -1,0 +1,573 @@
+import logging
+import time
+from typing import Callable, List, Optional
+
+from google import genai
+from google.genai import types
+
+from src.utils.api_error_policy import (
+    classify_api_error,
+    handle_api_error_retry,
+)
+from src.services.agent.internal_tags import strip_internal_markup
+from src.services.agent.tool_declarations import build_function_declaration_tools
+from src.services.agent.tool_runtime import build_tool_history_entry
+from src.services.agent.tool_runtime import (
+    build_tool_registry,
+    execute_tool_calls,
+)
+
+logger = logging.getLogger(__name__)
+_MAX_FALLBACK_ATTEMPTS = 6
+
+def _merge_text_segments(parts: List[str]) -> str:
+    return "".join(str(part or "") for part in parts).strip()
+
+def get_client_snapshot(handler) -> tuple[int, object]:
+    with handler._client_state_lock:
+        key_index = int(handler.current_key_index)
+        client = handler.client
+    return key_index, client
+
+def select_chat_model_for_attempt(handler) -> str:
+    return str(getattr(handler, "chat_model_name", "")).strip()
+
+def select_background_model_for_attempt(handler) -> str:
+    model = str(getattr(handler, "background_model_name", "")).strip()
+    if not model:
+        raise ValueError("No background model configured")
+    return model
+
+
+
+def _extract_function_calls(response) -> List[types.FunctionCall]:
+    calls = []
+
+    direct_calls = getattr(response, "function_calls", None)
+    if isinstance(direct_calls, list):
+        for item in direct_calls:
+            if item is not None:
+                calls.append(item)
+    if calls:
+        return calls
+
+    candidates = getattr(response, "candidates", None) or []
+    for candidate in candidates:
+        content = getattr(candidate, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            fc = getattr(part, "function_call", None)
+            if fc is not None:
+                calls.append(fc)
+    return calls
+
+def _extract_response_text_parts(response) -> tuple[str, str]:
+    thought_texts: List[str] = []
+    answer_texts: List[str] = []
+    candidates = getattr(response, "candidates", None) or []
+    for candidate in candidates:
+        content = getattr(candidate, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for part in parts:
+            text = getattr(part, "text", None)
+            if text:
+                if bool(getattr(part, "thought", False)):
+                    thought_texts.append(str(text))
+                else:
+                    answer_texts.append(str(text))
+
+    return _merge_text_segments(thought_texts), _merge_text_segments(answer_texts)
+
+
+def _complete_chat_response(chat, message_parts) -> dict:
+    response = chat.send_message(message_parts)
+    thought_text, answer_text = _extract_response_text_parts(response)
+    finish_reason = None
+    candidates = getattr(response, "candidates", None) or []
+    for candidate in candidates:
+        candidate_finish = getattr(candidate, "finish_reason", None)
+        if candidate_finish:
+            finish_reason = candidate_finish
+            break
+
+    return {
+        "text": answer_text.strip(),
+        "thought_text": thought_text.strip(),
+        "function_calls": list(_extract_function_calls(response) or []),
+        "finish_reason": finish_reason,
+        "malformed_function_call": _has_malformed_function_call_response(response),
+        "usage_response": response,
+    }
+
+
+def _summarize_empty_response(response) -> str:
+    if response is None:
+        return "response=None"
+    candidates = getattr(response, "candidates", None) or []
+    reasons = [str(getattr(c, "finish_reason", "?")) for c in candidates[:2]]
+    return f"type={type(response).__name__} candidates={len(candidates)} finish_reasons={reasons}"
+
+
+def _has_malformed_function_call_response(response) -> bool:
+    try:
+        candidates = getattr(response, "candidates", None) or []
+        for candidate in candidates:
+            finish_reason = str(getattr(candidate, "finish_reason", "") or "").upper()
+            if "MALFORMED_FUNCTION_CALL" in finish_reason:
+                return True
+    except Exception:
+        return False
+    return False
+
+def _get_pending_outbound_snapshot(handler) -> dict:
+    media_count = 0
+    file_count = 0
+    try:
+        with handler._outbound_media_lock:
+            media_count = len(getattr(handler, "_pending_outbound_media", []) or [])
+    except Exception:
+        media_count = 0
+    try:
+        with handler._outbound_file_lock:
+            file_count = len(getattr(handler, "_pending_outbound_files", []) or [])
+    except Exception:
+        file_count = 0
+    return {
+        "media_count": int(media_count),
+        "file_count": int(file_count),
+    }
+
+
+def _cancel_event(handler):
+    """Return the cancellation Event for the active request, or None."""
+    bridge = getattr(handler._tool_call_local, "request_bridge", None)
+    return getattr(bridge, "cancel_event", None) if bridge else None
+
+
+def _is_cancelled(handler) -> bool:
+    bridge = getattr(handler._tool_call_local, "request_bridge", None)
+    return bool(bridge and getattr(bridge, "is_cancelled", False))
+
+
+def _sleep_or_cancel(handler, seconds: float) -> None:
+    """Sleep, but return early (raising cancellation) if the user cancels.
+
+    Replaces bare time.sleep so a /cancel during the retry backoff is honored
+    immediately instead of waiting out the full delay.
+    """
+    event = _cancel_event(handler)
+    if event is not None:
+        event.wait(seconds)
+        if event.is_set():
+            raise RuntimeError("cancelled")
+    else:
+        time.sleep(seconds)
+    if _is_cancelled(handler):
+        raise RuntimeError("cancelled")
+
+
+def _raise_if_cancelled(handler) -> None:
+    """Raise RuntimeError('cancelled') if the active request was cancelled.
+
+    Call this between attempts (before continue / sleep) so a /cancel issued
+    during an API call is honored at the start of the next attempt, not only
+    after a retry backoff.
+    """
+    if _is_cancelled(handler):
+        raise RuntimeError("cancelled")
+
+
+def _build_tool_failure_fallback_system(
+    system_prompt: str,
+    reason_text: str,
+    called_tool_names: Optional[List[str]] = None,
+    outbound_snapshot: Optional[dict] = None,
+) -> str:
+    tool_names = [str(name or "").strip() for name in (called_tool_names or []) if str(name or "").strip()]
+    outbound = outbound_snapshot if isinstance(outbound_snapshot, dict) else {}
+    artifact_notes: List[str] = []
+    if int(outbound.get("media_count", 0) or 0) > 0:
+        artifact_notes.append(f"{int(outbound.get('media_count', 0) or 0)} media sudah berhasil disiapkan")
+    if int(outbound.get("file_count", 0) or 0) > 0:
+        artifact_notes.append(f"{int(outbound.get('file_count', 0) or 0) or 0} file sudah berhasil disiapkan")
+    artifact_text = "; ".join(artifact_notes) if artifact_notes else "tidak ada artefak tool yang berhasil disiapkan"
+    tools_text = ", ".join(tool_names) if tool_names else "tidak diketahui"
+    return (
+        f"{system_prompt}\n\n"
+        "[SYSTEM - TOOL FAILURE FALLBACK]\n"
+        "Percobaan memakai tool atau data live gagal setelah beberapa percobaan.\n"
+        "Dalam jawaban finalmu, jika user meminta data live, verifikasi, atau aksi tool, kamu HARUS bilang dengan jelas bahwa pengecekan atau eksekusi barusan gagal, tidak tersedia, atau tidak berhasil diselesaikan.\n"
+        "Jangan mengklaim hasil tool, data real-time, atau aksi file/sistem seolah-olah sudah berhasil kalau memang belum berhasil.\n"
+        "Kamu tetap boleh membantu dengan pengetahuan umum, penalaran biasa, saran, atau langkah manual selama kamu jujur soal keterbatasan ini.\n"
+        "Jika ada artefak yang memang sudah berhasil disiapkan untuk user, kamu boleh menyebut itu secara singkat tanpa berpura-pura semua tool berhasil.\n"
+        f"Tool yang sempat terlibat: {tools_text}.\n"
+        f"Status artefak: {artifact_text}.\n"
+        f"Alasan internal singkat: {reason_text}.\n"
+        "[END SYSTEM]"
+    )
+
+def _consume_staged_native_media_parts(handler, attr_name: str) -> List[types.Part]:
+    staged = getattr(handler._tool_call_local, attr_name, None)
+    setattr(handler._tool_call_local, attr_name, [])
+    if not isinstance(staged, list) or not staged:
+        return []
+    parts: List[types.Part] = []
+    for item in staged[:6]:
+        if not isinstance(item, dict):
+            continue
+        data = item.get("data")
+        mime = str(item.get("mime_type") or "").strip().lower()
+        if not isinstance(data, (bytes, bytearray)) or not data or not mime:
+            continue
+        try:
+            parts.append(types.Part.from_bytes(data=bytes(data), mime_type=mime))
+        except Exception:
+            continue
+    return parts
+
+
+def initialize_client(handler):
+    try:
+        with handler._client_state_lock:
+            handler.client = genai.Client(api_key=handler.api_keys[handler.current_key_index])
+    except Exception as e:
+        logger.critical("Inisialisasi client chat gagal: %s", e)
+        raise
+
+
+def rotate_api_key(handler) -> bool:
+    with handler._client_state_lock:
+        total_keys = len(handler.api_keys)
+        if total_keys <= 1:
+            return False
+        current_index = int(handler.current_key_index)
+        new_key_index = (current_index + 1) % total_keys
+
+    try:
+        with handler._client_state_lock:
+            handler.current_key_index = new_key_index
+            handler.client = genai.Client(api_key=handler.api_keys[handler.current_key_index])
+            active_index = int(handler.current_key_index)
+        logger.warning(
+            "berpindah ke API key #%d",active_index + 1,
+        )
+        return True
+    except Exception as e:
+        logger.error("Gagal mengganti API key chat: %s", e)
+        return False
+
+def call_background_generate_content(handler, contents: list, config=None):
+    models = [str(m).strip() for m in (getattr(handler, "background_model_candidates", []) or []) if str(m).strip()]
+    if not models:
+        single_model = str(getattr(handler, "background_model_name", "")).strip()
+        if single_model:
+            models = [single_model]
+    if not models:
+        raise ValueError("No background models configured")
+
+    attempt = 0
+    while True:
+        model = select_background_model_for_attempt(handler)
+        request_key_index = int(handler.current_key_index)
+        try:
+            request_key_index, request_client = get_client_snapshot(handler)
+            response = request_client.models.generate_content(
+                model=model,
+                contents=contents,
+                config=config,
+            )
+
+            logger.info(
+                "mode=background_generate_content model=%s",
+                model,
+            )
+            return response
+        except Exception as e:
+            error_msg = str(e).lower()
+            classify_api_error(e)
+            logger.warning(
+                "Percobaan background %d gagal ( API key #%d, model %s): %s",
+                attempt + 1,
+                request_key_index + 1,
+                model,
+                e,
+            )
+            if "400" in error_msg or "invalid argument" in error_msg:
+                logger.error(
+                    "Request background tidak valid untuk model %s (API key #%d), percobaan dihentikan.",
+                    model,
+                    request_key_index + 1,
+                )
+                raise
+
+            if handle_api_error_retry(rotate_api_key_fn=lambda: rotate_api_key(handler)):
+                _raise_if_cancelled(handler)
+                attempt += 1
+                continue
+
+            _sleep_or_cancel(handler, 2.0)
+            attempt += 1
+
+def generate(
+    handler,
+    model: str,
+    config: types.GenerateContentConfig,
+    history: List[types.Content],
+    user_parts: List[types.Part],
+    request_id: str = "",
+    max_tool_rounds: int = 16,
+) -> tuple[str, str]:
+    """Returns (answer_text, thought_text). thought_text may be empty."""
+    fallback_reason: Optional[str] = None
+    trace = str(request_id or "").strip()
+    trace_prefix = f"[GEN][{trace}]" if trace else "[GEN]"
+    logger.info("%s generate start | history=%d | user_parts=%d", trace_prefix, len(history or []), len(user_parts or []))
+
+    handler._tool_call_local.called_tools = set()
+    handler._tool_call_local.tool_history = []
+    handler._tool_call_local.native_media_inputs = []
+    handler._tool_call_local.last_terminal_cwd = ""
+    gen_t0 = time.perf_counter()
+    attempt = 0
+    called_tools_snapshot = set()
+    tool_rounds = 0
+    remote_calls = 0
+    accumulated_thoughts: List[str] = []
+    accumulated_contents: List[types.Content] = []
+    pending_parts = user_parts
+    try:
+        while True:
+            bridge = getattr(handler._tool_call_local, "request_bridge", None)
+            if _is_cancelled(handler):
+                logger.warning("%s Request cancelled by user", trace_prefix)
+                raise RuntimeError("cancelled")
+
+            att_t0 = time.perf_counter()
+            request_key_index = int(handler.current_key_index)
+            logger.info("%s attempt=%d | model=%s | key=%d", trace_prefix, attempt + 1, model, request_key_index + 1)
+
+            try:
+                request_key_index, request_client = get_client_snapshot(handler)
+                resume_history = accumulated_contents if accumulated_contents else history
+                logger.info("%s create_chat (resume=%s)", trace_prefix, bool(accumulated_contents))
+                chat = request_client.chats.create(
+                    model=model,
+                    history=resume_history,
+                    config=config,
+                )
+                tool_registry = []
+                if config.tools:
+                    tool_registry = build_tool_registry(config.tools)
+
+                while True:
+                    # Check cancellation
+                    bridge = getattr(handler._tool_call_local, "request_bridge", None)
+                    if bridge and getattr(bridge, "is_cancelled", False):
+                        logger.warning("%s Request cancelled by user in tool loop", trace_prefix)
+                        raise RuntimeError("cancelled")
+
+                    tool_rounds += 1
+                    if tool_rounds > max_tool_rounds:
+                        fallback_reason = (
+                            f"model terus mengeluarkan tool call tanpa final response setelah {max_tool_rounds} putaran"
+                        )
+                        logger.error("%s tool round limit exceeded", trace_prefix)
+                        raise RuntimeError("tool_round_limit_exceeded")
+
+                    logger.info("%s round=%d send_message", trace_prefix, tool_rounds)
+                    pending_parts_list = list(pending_parts)
+                    if not accumulated_contents or accumulated_contents[-1].role != "user" or accumulated_contents[-1].parts != pending_parts_list:
+                        accumulated_contents.append(types.Content(role="user", parts=pending_parts_list))
+                    stream_result = _complete_chat_response(
+                        chat,
+                        pending_parts,
+                    )
+                    function_calls = list(stream_result.get("function_calls") or [])
+                    round_thought = str(stream_result.get("thought_text") or "").strip()
+                    if round_thought:
+                        accumulated_thoughts.append(round_thought)
+                        logger.debug("%s round=%d captured thought_len=%d", trace_prefix, tool_rounds, len(round_thought))
+                    planned_tool_names = []
+                    seen_names = set()
+                    for fc in function_calls:
+                        fn_name = str(getattr(fc, "name", "") or "").strip()
+                        if fn_name and fn_name not in seen_names:
+                            planned_tool_names.append(fn_name)
+                            seen_names.add(fn_name)
+                    if function_calls:
+                        logger.info("%s round=%d model requested %d tool call(s)", trace_prefix, tool_rounds, len(function_calls))
+                        budgeted_calls = [
+                            fc for fc in function_calls
+                            if str(getattr(fc, "name", "") or "").strip()
+                        ]
+                        remaining_budget = max_tool_rounds - remote_calls
+                        if budgeted_calls and remaining_budget <= 0:
+                            raise ValueError("Maximum remote tool calls reached before final response.")
+
+                        called_tools = getattr(handler._tool_call_local, "called_tools", None)
+                        if isinstance(called_tools, set):
+                            for fc in function_calls:
+                                fn_name = str(getattr(fc, "name", "") or "").strip()
+                                if fn_name:
+                                    called_tools.add(fn_name)
+
+                        bridge = getattr(handler._tool_call_local, "request_bridge", None)
+                        if bridge and getattr(bridge, "is_cancelled", False):
+                            logger.warning("%s Request cancelled by user before executing tool calls", trace_prefix)
+                            raise RuntimeError("cancelled")
+
+                        accumulated_contents.append(
+                            types.Content(
+                                role="model",
+                                parts=[types.Part(function_call=fc) for fc in function_calls],
+                            )
+                        )
+                        tool_results = execute_tool_calls(
+                            tool_registry,
+                            function_calls,
+                        )
+                        logger.info("%s round=%d executed %d tool result(s)", trace_prefix, tool_rounds, len(tool_results))
+                        budgeted_executed = sum(
+                            1 for item in tool_results
+                            if str(item.get("name") or "").strip()
+                        )
+                        remote_calls += budgeted_executed
+                        if not tool_results:
+                            raise ValueError("Tool call detected but no valid executable function was found.")
+
+                        pending_parts = [
+                            types.Part.from_function_response(
+                                name=item["name"],
+                                response={"result": item["output"]},
+                            )
+                            for item in tool_results
+                        ]
+                        tool_history = getattr(handler._tool_call_local, "tool_history", None)
+                        if isinstance(tool_history, list):
+                            for idx, item in enumerate(tool_results):
+                                raw_args = getattr(function_calls[idx], "args", None) if idx < len(function_calls) else None
+                                tool_history.append(
+                                    build_tool_history_entry(
+                                        name=item.get("name"),
+                                        args=raw_args,
+                                        output=item.get("output"),
+                                    )
+                                )
+
+                        logger.info(
+                            "[TOOL-CALL] Executed %d tool call(s), parallel=%s, round=%d/%d",
+                            len(tool_results),
+                            any(item.get("parallel") for item in tool_results),
+                            tool_rounds,
+                            max_tool_rounds,
+                        )
+                        continue
+
+                    response_text = strip_internal_markup(stream_result.get("text"))
+                    staged_native_parts = _consume_staged_native_media_parts(handler, "native_media_inputs")
+                    if staged_native_parts:
+                        logger.info("%s round=%d sending %d staged native media part(s) in next turn", trace_prefix, tool_rounds, len(staged_native_parts))
+                        pending_parts = staged_native_parts
+                        pending_parts.append(types.Part(text="[Sistem: Berikut adalah file media yang Anda minta untuk dianalisis.]"))
+                        continue
+
+                    if response_text:
+                        logger.info("%s round=%d model returned final text_len=%d", trace_prefix, tool_rounds, len(response_text))
+
+                        logger.info(
+                            "[CHAT] mode=%s model=%s",
+                            "chat_with_tools",
+                            model,
+                        )
+                        logger.info(
+                            "%s [LATENCY] generate success in %.1fms",
+                            trace_prefix,
+                            (time.perf_counter() - gen_t0) * 1000.0,
+                        )
+                        all_thoughts = _merge_text_segments(accumulated_thoughts)
+                        logger.info("%s thought captured: rounds=%d total_thought_len=%d", trace_prefix, tool_rounds, len(all_thoughts))
+                        return response_text, all_thoughts
+                    empty_summary = _summarize_empty_response(stream_result.get("usage_response"))
+                    logger.warning(
+                        "%s model gave no final answer in tools mode (batch_tool=%d, pending=%d). Detail: %s",
+                        trace_prefix,
+                        remote_calls,
+                        len(pending_parts or []),
+                        empty_summary,
+                    )
+                    if bool(stream_result.get("malformed_function_call")):
+                        called_tools = getattr(handler._tool_call_local, "called_tools", None)
+                        called_list = sorted(list(called_tools)) if isinstance(called_tools, set) else []
+                        logger.error(
+                            "%s [MALFORMED-FC] planned_tools=%s | called_tools=%s | remote_calls=%d | pending_parts=%d",
+                            trace_prefix,
+                            planned_tool_names,
+                            called_list,
+                            remote_calls,
+                            len(pending_parts or []),
+                        )
+                        raise RuntimeError("malformed_function_call")
+                    raise ValueError("Empty response received")
+            except Exception as e:
+                error_msg = str(e).lower()
+                if "cancelled" in error_msg:
+                    raise
+
+                classify_api_error(e)
+                logger.warning(
+                    "%s generate failed (attempt %d model=%s key #%d): %s",
+                    trace_prefix,
+                    attempt + 1,
+                    model,
+                    request_key_index + 1,
+                    e,
+                )
+
+                if "tool_round_limit_exceeded" in error_msg:
+                    logger.error(
+                        "%s tool loop exceeded safe rounds, falling back without tools.",
+                        trace_prefix,
+                    )
+                    fallback_reason = fallback_reason or "model terus mengulang tool call tanpa final response"
+                    break
+
+                if "malformed_function_call" in error_msg:
+                    logger.error(
+                        "%s malformed function call, falling back without tools.",
+                        trace_prefix,
+                    )
+                    fallback_reason = "model mengirim malformed function call pada request tools"
+                    break
+
+                if "400" in error_msg or "invalid argument" in error_msg or "not supported" in error_msg:
+                    logger.error(
+                        "%s model rejected tools, falling back without tools.",
+                        trace_prefix,
+                    )
+                    fallback_reason = "model menolak pemanggilan tools pada request ini"
+                    break
+
+                if handle_api_error_retry(rotate_api_key_fn=lambda: rotate_api_key(handler)):
+                    _raise_if_cancelled(handler)
+                    attempt += 1
+                    continue
+
+                _sleep_or_cancel(handler, 2.0)
+                attempt += 1
+            finally:
+                logger.debug(
+                    "[LATENCY] generate took %.1fms",
+                    (time.perf_counter() - att_t0) * 1000.0,
+                )
+    except Exception as e:
+        logger.error("%s generate failed after all attempts: %s", trace_prefix, e)
+    finally:
+        called_tools_snapshot = set(getattr(handler._tool_call_local, "called_tools", None) or [])
+        handler._tool_call_local.called_tools = set()
+        handler._tool_call_local.tool_history = []
+        handler._tool_call_local.native_media_inputs = []
+        handler._tool_call_local.last_terminal_cwd = ""
+
+    logger.warning("%s tools mode stopped, continuing without tools", trace_prefix)
+    if fallback_reason is None:
+        fallback_reason = "tool atau akses data live gagal setelah beberapa percobaan"
