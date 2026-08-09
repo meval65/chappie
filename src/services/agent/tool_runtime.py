@@ -70,6 +70,7 @@ def build_tool_registry(tools: Optional[list]) -> Dict[str, Callable]:
         name = str(getattr(fn, "__name__", "") or "").strip()
         if name:
             registry[name] = fn
+            registry[name.lower()] = fn
     return registry
 
 
@@ -103,7 +104,12 @@ def run_single_tool(tool_registry: dict, name: str, args: Optional[dict]) -> str
         except Exception as e:
             return f"[TOOL_ERROR {name}] Failed executing MCP tool: {e}"
 
-    fn = tool_registry.get(name)
+    fn = tool_registry.get(name) or tool_registry.get(name.lower())
+    if fn is None:
+        for k, v in tool_registry.items():
+            if k.lower() == name.lower():
+                fn = v
+                break
     if fn is None:
         return f"[TOOL_ERROR {name}] Tool tidak ditemukan."
     try:

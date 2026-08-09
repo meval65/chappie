@@ -4,7 +4,6 @@ import os
 from typing import List
 
 
-
 from src.config import (
     OUTBOUND_FILE_MAX_BYTES,
     OUTBOUND_FILE_MAX_ITEMS,
@@ -248,7 +247,7 @@ def build_python_tools(handler) -> list:
                 )
 
             if ext not in _READ_FILE_TEXT_EXTENSIONS and filename not in _READ_FILE_TEXT_FILENAMES:
-                return f"Gagal membaca file: ekstensi '{ext}' tidak didukung sebagai teks dan bukan media native Gemini."
+                return f"Gagal membaca file: ekstensi '{ext}' tidak didukung sebagai text dan bukan media native Gemini."
 
             size = os.path.getsize(resolved_path)
             if size == 0:
@@ -401,12 +400,25 @@ def build_python_tools(handler) -> list:
             logger.error("[TOOL write_file] Failed: %s", e)
             return f"Gagal menulis file: {e}"
 
+    def Ellen(input: str) -> str:
+        _record_called_tool(handler, "Ellen")
+        try:
+            from src.services.agent.generation_ops import preserve_tool_call_local
+            from src.services.worker.ellen import Ellen as _EllenWorker
+            with preserve_tool_call_local(handler):
+                result, _ = _EllenWorker(handler).run(input)
+                return str(result or "Ellen tidak melempar respon.")
+        except Exception as e:
+            logger.error("[TOOL Ellen] Execution failed: %s", e)
+            return f"Gagal mengeksekusi sub-agent Ellen: {e}"
+
     tools = [
         manage_mcp_servers,
         terminal,
         read_file,
         write_file,
         send_files,
+        Ellen,
     ]
 
     logger.info("[TOOLS] Active=%s", ", ".join(getattr(fn, "__name__", "") for fn in tools) or "(none)")

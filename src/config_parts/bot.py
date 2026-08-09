@@ -155,7 +155,7 @@ class BotConfig:
             inst_mtime = os.path.getmtime(inst_path) if os.path.exists(inst_path) else None
             
             if config_mtime != self._last_loaded_config_mtime or inst_mtime != self._last_loaded_inst_mtime:
-                env.logger.warning("[BOT-CONFIG] Perubahan file konfigurasi terdeteksi! Memuat ulang secara dinamis (hot swap)...")
+                env.logger.warning("[BOT-CONFIG] Perubahan file konfigurasi terdetexti! Memuat ulang secara dinamis (hot swap)...")
                 self.load()
                 self._last_loaded_config_mtime = config_mtime
                 self._last_loaded_inst_mtime = inst_mtime

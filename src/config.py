@@ -12,8 +12,6 @@ from .config_parts.credentials import (
     METEOSOURCE_API_KEY,
     TIMEZONE,
     WEATHER_PLACE_ID,
-    ROUTER_API_KEY,
-    ROUTER_BASE_URL,
 )
 
 # --- LLM ---
@@ -42,6 +40,7 @@ from .config_parts.limits import (
 from .config_parts.paths import (
     LOG_DIR,
     RUNTIME_DIR,
+    WORKER_DIR,
     SESSION_DIR,
     STORAGE_DIR,
     TEMP_INBOUND_DIR,

@@ -6,6 +6,7 @@ from google.genai import types
 
 from src.config import BOT_DISPLAY_NAME
 from src.services.agent import generation_ops, media_ops
+from src.services.agent import internal_tags as it
 from src.services.agent.image_pipeline import (
     build_user_message_parts,
     prepare_image_inputs,
@@ -15,10 +16,10 @@ from src.services.agent.prompt_pipeline import build_prompt_state, gather_sessio
 from src.services.agent.tool_declarations import build_function_declaration_tools, _FUNCTION_DECLARATION_MAP
 
 class LLMGenerationError(Exception):
-    """Raised when generating a response from an LLM fails."""
     pass
 
 logger = logging.getLogger(__name__)
+
 
 def execute_chat_flow(
     handler,
@@ -36,28 +37,34 @@ def execute_chat_flow(
     trace = str(request_id or "").strip()
     trace_prefix = f"[FLOW][{trace}]" if trace else "[FLOW]"
 
-    session_data = gather_session_data(handler)
-    logger.info("%s session gathered | history=%d", trace_prefix, len(session_data.get("history", [])))
-    relevant_memories = retrieve_memories(handler, user_text)
-
-    prompt_state = build_prompt_state(
-        handler,
-        query_text=user_text,
-        user_profile_context=user_profile_context,
-        session_data=session_data,
-        relevant_memories=relevant_memories,
-        extra_instruction=extra_instruction or proactive_trigger_note,
-    )
-
     prepared_images = prepare_image_inputs(
         user_text=user_text,
         image_path=image_path,
         image_paths=image_paths,
         reply_image_paths=reply_image_paths,
         native_media_paths=native_media_paths,
+        document_paths=document_paths,
     )
     if (image_path or image_paths) and not prepared_images.primary_image_parts:
         raise LLMGenerationError("Gambar yang dikirim tidak bisa diproses sebagai input visual.")
+
+    session_data = gather_session_data(handler)
+    logger.info("%s session gathered | history=%d", trace_prefix, len(session_data.get("history", [])))
+
+    text_memories, retrieved_media_parts = retrieve_memories(
+        handler,
+        user_text,
+        stored_image_paths=prepared_images.stored_image_paths,
+    )
+
+    prompt_state = build_prompt_state(
+        handler,
+        query_text=user_text,
+        user_profile_context=user_profile_context,
+        session_data=session_data,
+        relevant_memories=text_memories,
+        extra_instruction=extra_instruction or proactive_trigger_note,
+    )
 
     gemini_history = media_ops.build_gemini_history(session_data["history"])
     logger.info(
@@ -76,12 +83,18 @@ def execute_chat_flow(
         image_paths=prepared_images.stored_image_paths,
     )
 
+    if retrieved_media_parts:
+        logger.info("%s injecting %d retrieved media part(s) from LTM", trace_prefix, len(retrieved_media_parts))
+        user_parts.append(types.Part(text=it.tag(it.INTERNAL_NOTE, "Gambar berikut ditemukan dari memori visual yang relevan dengan pertanyaan kamu:")))
+        user_parts.extend(retrieved_media_parts)
+
     logger.info(
-        "%s generation input ready | text_len=%d | history_images=%d | reply_visual=%d",
+        "%s generation input ready | text_len=%d | history_images=%d | reply_visual=%d | ltm_media=%d",
         trace_prefix,
         len(str(getattr(user_parts[0], "text", "") or "")),
         len(prepared_images.stored_image_paths),
         len(prepared_images.reply_visual_parts),
+        len(retrieved_media_parts),
     )
 
     include_thoughts = getattr(handler.bot_config, "include_thoughts", True)
@@ -109,6 +122,8 @@ def execute_chat_flow(
         history=gemini_history,
         user_parts=user_parts,
         request_id=trace,
+        tools=handler._tools,
+        max_tool_rounds=15,
     )
     logger.info("%s model returned text_len=%d thought_len=%d", trace_prefix, len(str(answer_text or "")), len(str(thought_text or "")))
 
@@ -125,6 +140,13 @@ def execute_chat_flow(
             image_paths=[*prepared_images.stored_image_paths, *(reply_image_paths or [])],
             request_id=trace,
         )
+        if prepared_images.stored_image_paths:
+            caption = _build_media_caption(user_text, answer_text)
+            handler._bg_executor.submit(
+                _save_media_to_ltm,
+                prepared_images.stored_image_paths,
+                caption,
+            )
     else:
         logger.warning("%s empty final response after sanitization", trace_prefix)
 
@@ -134,6 +156,26 @@ def execute_chat_flow(
     if not has_content:
         return {"thought": "", "answer": "Tidak bisa membuat respons. Coba lagi."}
     return {"thought": thought_text, "answer": answer_text}
+
+
+def _build_media_caption(user_text: str, answer_text: str) -> str:
+    user_part = str(user_text or "").strip()[:300]
+    model_part = str(answer_text or "").strip()[:500]
+    parts = []
+    if user_part:
+        parts.append(f"User: {user_part}")
+    if model_part:
+        parts.append(f"Assistant: {model_part}")
+    return "\n".join(parts)
+
+
+def _save_media_to_ltm(image_paths: List[str], caption: str) -> None:
+    try:
+        from src.services.database.memory import memory_db
+        memory_db.add_media(path=image_paths, caption=caption)
+        logger.info("[LTM] Saved %d media file(s) to LTM", len(image_paths))
+    except Exception as e:
+        logger.error("[LTM] Failed to save media to LTM: %s", e)
 
 
 def persist_response(
@@ -152,6 +194,7 @@ def persist_response(
         document_paths=document_paths,
         tool_history=tool_history,
     )
+    handler._tool_call_local.tool_history = []
     if extracted:
         summary_order = handler.session_manager.reserve_rolling_summary_order()
         handler._bg_executor.submit(

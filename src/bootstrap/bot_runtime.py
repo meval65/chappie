@@ -100,8 +100,8 @@ class Chappie(commands.Bot):
         async def purge_command(interaction: discord.Interaction):
             await self._confirm_purge(interaction)
 
-        @self.tree.command(name="include_thoughts", description="Mengaktifkan atau menonaktifkan tampilan teks proses berpikir di chat Discord")
-        @discord.app_commands.describe(enabled="Set True untuk menampilkan teks proses berpikir, False untuk menyembunyikannya")
+        @self.tree.command(name="include_thoughts", description="Mengaktifkan atau menonaktifkan tampilan text proses berpikir di chat Discord")
+        @discord.app_commands.describe(enabled="Set True untuk menampilkan text proses berpikir, False untuk menyembunyikannya")
         async def include_thoughts_command(interaction: discord.Interaction, enabled: bool):
             await self._update_include_thoughts_setting(interaction, enabled)
 
@@ -154,7 +154,7 @@ class Chappie(commands.Bot):
             bot_config = services.bot_config
             await asyncio.to_thread(bot_config.set_include_thoughts, enabled)
             status_str = "ditampilkan" if enabled else "disembunyikan"
-            await interaction.response.send_message(f"Tampilan teks proses berpikir model Gemini berhasil {status_str}!")
+            await interaction.response.send_message(f"Tampilan text proses berpikir model Gemini berhasil {status_str}!")
         except Exception as e:
             logger.error("Failed to update include thoughts setting: %s", e)
             await interaction.response.send_message(f"Gagal mengubah pengaturan tampilan proses berpikir: {e}", ephemeral=True)

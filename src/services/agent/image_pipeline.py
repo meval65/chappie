@@ -28,6 +28,7 @@ def prepare_image_inputs(
     image_paths: Optional[List[str]] = None,
     reply_image_paths: Optional[List[str]] = None,
     native_media_paths: Optional[List[str]] = None,
+    document_paths: Optional[List[str]] = None,
 ) -> PreparedImageInputs:
     combined_user_text = str(user_text or "")
     primary_image_parts: List[types.Part] = []
@@ -36,17 +37,22 @@ def prepare_image_inputs(
     stored_image_paths: List[str] = []
 
     inbound_image_paths = normalize_image_paths(image_path, image_paths)
+    for doc_path in document_paths or []:
+        clean_doc = str(doc_path or "").strip()
+        if clean_doc and os.path.isfile(clean_doc) and clean_doc not in inbound_image_paths:
+            inbound_image_paths.append(clean_doc)
+
     for candidate_path in inbound_image_paths:
         if not os.path.isfile(candidate_path):
             continue
         try:
             native_part = native_part_from_path(candidate_path)
             if native_part is None:
-                raise ValueError("gambar tidak bisa disiapkan sebagai media native")
+                raise ValueError("file tidak bisa disiapkan sebagai media native")
             primary_image_parts.append(native_part)
             stored_image_paths.append(candidate_path)
         except Exception as e:
-            logger.error("Failed ingesting inbound image %s: %s", candidate_path, e)
+            logger.error("Failed ingesting inbound media %s: %s", candidate_path, e)
 
     for candidate_path in reply_image_paths or []:
         clean = str(candidate_path or "").strip()
@@ -61,7 +67,7 @@ def prepare_image_inputs(
                 raise ValueError("gambar reply tidak bisa disiapkan sebagai media native")
             reply_visual_parts.append(
                 types.Part(
-                    text=it.tag(it.INTERNAL_NOTE, "Konteks: ini media visual dari pesan yang direply user, bukan upload baru pada request saat ini.")
+                    text=it.tag(it.INTERNAL_NOTE, "Kontext: ini media visual dari pesan yang direply user, bukan upload baru pada request saat ini.")
                 )
             )
             reply_visual_parts.append(native_part)

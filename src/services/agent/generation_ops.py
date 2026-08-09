@@ -1,6 +1,7 @@
 import logging
 import time
-from typing import Callable, List, Optional
+from contextlib import contextmanager
+from typing import List, Optional
 
 from google import genai
 from google.genai import types
@@ -10,7 +11,6 @@ from src.utils.api_error_policy import (
     handle_api_error_retry,
 )
 from src.services.agent.internal_tags import strip_internal_markup
-from src.services.agent.tool_declarations import build_function_declaration_tools
 from src.services.agent.tool_runtime import build_tool_history_entry
 from src.services.agent.tool_runtime import (
     build_tool_registry,
@@ -18,7 +18,56 @@ from src.services.agent.tool_runtime import (
 )
 
 logger = logging.getLogger(__name__)
-_MAX_FALLBACK_ATTEMPTS = 6
+
+_global_client = None
+
+@contextmanager
+def preserve_tool_call_local(handler):
+    local_obj = getattr(handler, "_tool_call_local", None)
+    if local_obj is None:
+        yield
+        return
+    saved = {
+        "called_tools": getattr(local_obj, "called_tools", None),
+        "tool_history": getattr(local_obj, "tool_history", None),
+        "native_media_inputs": getattr(local_obj, "native_media_inputs", None),
+        "last_terminal_cwd": getattr(local_obj, "last_terminal_cwd", None),
+        "request_bridge": getattr(local_obj, "request_bridge", None),
+    }
+    local_obj.called_tools = set()
+    local_obj.tool_history = []
+    local_obj.native_media_inputs = []
+    local_obj.last_terminal_cwd = ""
+    try:
+        yield
+    finally:
+        if saved["called_tools"] is not None:
+            local_obj.called_tools = saved["called_tools"]
+        if saved["tool_history"] is not None:
+            local_obj.tool_history = saved["tool_history"]
+        if saved["native_media_inputs"] is not None:
+            local_obj.native_media_inputs = saved["native_media_inputs"]
+        if saved["last_terminal_cwd"] is not None:
+            local_obj.last_terminal_cwd = saved["last_terminal_cwd"]
+        if saved["request_bridge"] is not None:
+            local_obj.request_bridge = saved["request_bridge"]
+
+def set_global_client(client) -> None:
+    global _global_client
+    _global_client = client
+
+def get_global_client():
+    return _global_client
+
+def _format_clean_error(e: Exception) -> str:
+    raw_str = str(e or "").strip()
+    if not raw_str:
+        return type(e).__name__
+    clean_lines = [line.strip() for line in raw_str.splitlines() if line.strip()]
+    first_line = clean_lines[0] if clean_lines else raw_str
+    if len(first_line) > 250:
+        first_line = first_line[:247] + "..."
+    return first_line
 
 def _merge_text_segments(parts: List[str]) -> str:
     return "".join(str(part or "") for part in parts).strip()
@@ -37,8 +86,6 @@ def select_background_model_for_attempt(handler) -> str:
     if not model:
         raise ValueError("No background model configured")
     return model
-
-
 
 def _extract_function_calls(response) -> List[types.FunctionCall]:
     calls = []
@@ -77,7 +124,6 @@ def _extract_response_text_parts(response) -> tuple[str, str]:
                     answer_texts.append(str(text))
 
     return _merge_text_segments(thought_texts), _merge_text_segments(answer_texts)
-
 
 def _complete_chat_response(chat, message_parts) -> dict:
     response = chat.send_message(message_parts)
@@ -176,36 +222,6 @@ def _raise_if_cancelled(handler) -> None:
     if _is_cancelled(handler):
         raise RuntimeError("cancelled")
 
-
-def _build_tool_failure_fallback_system(
-    system_prompt: str,
-    reason_text: str,
-    called_tool_names: Optional[List[str]] = None,
-    outbound_snapshot: Optional[dict] = None,
-) -> str:
-    tool_names = [str(name or "").strip() for name in (called_tool_names or []) if str(name or "").strip()]
-    outbound = outbound_snapshot if isinstance(outbound_snapshot, dict) else {}
-    artifact_notes: List[str] = []
-    if int(outbound.get("media_count", 0) or 0) > 0:
-        artifact_notes.append(f"{int(outbound.get('media_count', 0) or 0)} media sudah berhasil disiapkan")
-    if int(outbound.get("file_count", 0) or 0) > 0:
-        artifact_notes.append(f"{int(outbound.get('file_count', 0) or 0) or 0} file sudah berhasil disiapkan")
-    artifact_text = "; ".join(artifact_notes) if artifact_notes else "tidak ada artefak tool yang berhasil disiapkan"
-    tools_text = ", ".join(tool_names) if tool_names else "tidak diketahui"
-    return (
-        f"{system_prompt}\n\n"
-        "[SYSTEM - TOOL FAILURE FALLBACK]\n"
-        "Percobaan memakai tool atau data live gagal setelah beberapa percobaan.\n"
-        "Dalam jawaban finalmu, jika user meminta data live, verifikasi, atau aksi tool, kamu HARUS bilang dengan jelas bahwa pengecekan atau eksekusi barusan gagal, tidak tersedia, atau tidak berhasil diselesaikan.\n"
-        "Jangan mengklaim hasil tool, data real-time, atau aksi file/sistem seolah-olah sudah berhasil kalau memang belum berhasil.\n"
-        "Kamu tetap boleh membantu dengan pengetahuan umum, penalaran biasa, saran, atau langkah manual selama kamu jujur soal keterbatasan ini.\n"
-        "Jika ada artefak yang memang sudah berhasil disiapkan untuk user, kamu boleh menyebut itu secara singkat tanpa berpura-pura semua tool berhasil.\n"
-        f"Tool yang sempat terlibat: {tools_text}.\n"
-        f"Status artefak: {artifact_text}.\n"
-        f"Alasan internal singkat: {reason_text}.\n"
-        "[END SYSTEM]"
-    )
-
 def _consume_staged_native_media_parts(handler, attr_name: str) -> List[types.Part]:
     staged = getattr(handler._tool_call_local, attr_name, None)
     setattr(handler._tool_call_local, attr_name, [])
@@ -230,6 +246,7 @@ def initialize_client(handler):
     try:
         with handler._client_state_lock:
             handler.client = genai.Client(api_key=handler.api_keys[handler.current_key_index])
+            set_global_client(handler.client)
     except Exception as e:
         logger.critical("Inisialisasi client chat gagal: %s", e)
         raise
@@ -247,6 +264,7 @@ def rotate_api_key(handler) -> bool:
         with handler._client_state_lock:
             handler.current_key_index = new_key_index
             handler.client = genai.Client(api_key=handler.api_keys[handler.current_key_index])
+            set_global_client(handler.client)
             active_index = int(handler.current_key_index)
         logger.warning(
             "berpindah ke API key #%d",active_index + 1,
@@ -315,7 +333,8 @@ def generate(
     history: List[types.Content],
     user_parts: List[types.Part],
     request_id: str = "",
-    max_tool_rounds: int = 16,
+    tools: Optional[list] = None,
+    max_tool_rounds: int = 15,
 ) -> tuple[str, str]:
     """Returns (answer_text, thought_text). thought_text may be empty."""
     fallback_reason: Optional[str] = None
@@ -329,7 +348,6 @@ def generate(
     handler._tool_call_local.last_terminal_cwd = ""
     gen_t0 = time.perf_counter()
     attempt = 0
-    called_tools_snapshot = set()
     tool_rounds = 0
     remote_calls = 0
     accumulated_thoughts: List[str] = []
@@ -347,6 +365,9 @@ def generate(
             logger.info("%s attempt=%d | model=%s | key=%d", trace_prefix, attempt + 1, model, request_key_index + 1)
 
             try:
+                if not any(getattr(c, "role", "") == "model" for c in accumulated_contents):
+                    accumulated_contents = []
+
                 request_key_index, request_client = get_client_snapshot(handler)
                 resume_history = accumulated_contents if accumulated_contents else history
                 logger.info("%s create_chat (resume=%s)", trace_prefix, bool(accumulated_contents))
@@ -356,11 +377,10 @@ def generate(
                     config=config,
                 )
                 tool_registry = []
-                if config.tools:
-                    tool_registry = build_tool_registry(config.tools)
+                if tools:
+                    tool_registry = build_tool_registry(tools)
 
                 while True:
-                    # Check cancellation
                     bridge = getattr(handler._tool_call_local, "request_bridge", None)
                     if bridge and getattr(bridge, "is_cancelled", False):
                         logger.warning("%s Request cancelled by user in tool loop", trace_prefix)
@@ -416,12 +436,18 @@ def generate(
                             logger.warning("%s Request cancelled by user before executing tool calls", trace_prefix)
                             raise RuntimeError("cancelled")
 
-                        accumulated_contents.append(
-                            types.Content(
+                        model_content = None
+                        usage_resp = stream_result.get("usage_response")
+                        candidates = getattr(usage_resp, "candidates", None) or []
+                        if candidates and getattr(candidates[0], "content", None):
+                            model_content = candidates[0].content
+
+                        if not model_content or not getattr(model_content, "parts", None):
+                            model_content = types.Content(
                                 role="model",
                                 parts=[types.Part(function_call=fc) for fc in function_calls],
                             )
-                        )
+                        accumulated_contents.append(model_content)
                         tool_results = execute_tool_calls(
                             tool_registry,
                             function_calls,
@@ -513,14 +539,14 @@ def generate(
                 if "cancelled" in error_msg:
                     raise
 
-                classify_api_error(e)
+                classified = classify_api_error(e)
                 logger.warning(
                     "%s generate failed (attempt %d model=%s key #%d): %s",
                     trace_prefix,
                     attempt + 1,
                     model,
                     request_key_index + 1,
-                    e,
+                    _format_clean_error(e),
                 )
 
                 if "tool_round_limit_exceeded" in error_msg:
@@ -539,7 +565,9 @@ def generate(
                     fallback_reason = "model mengirim malformed function call pada request tools"
                     break
 
-                if "400" in error_msg or "invalid argument" in error_msg or "not supported" in error_msg:
+                status_code = int(classified.get("status_code") or 0)
+                reason_code = str(classified.get("reason_code") or "")
+                if status_code == 400 or reason_code == "invalid_argument":
                     logger.error(
                         "%s model rejected tools, falling back without tools.",
                         trace_prefix,
@@ -562,12 +590,8 @@ def generate(
     except Exception as e:
         logger.error("%s generate failed after all attempts: %s", trace_prefix, e)
     finally:
-        called_tools_snapshot = set(getattr(handler._tool_call_local, "called_tools", None) or [])
         handler._tool_call_local.called_tools = set()
-        handler._tool_call_local.tool_history = []
         handler._tool_call_local.native_media_inputs = []
         handler._tool_call_local.last_terminal_cwd = ""
 
-    logger.warning("%s tools mode stopped, continuing without tools", trace_prefix)
-    if fallback_reason is None:
-        fallback_reason = "tool atau akses data live gagal setelah beberapa percobaan"
+    return "", ""

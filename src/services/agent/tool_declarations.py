@@ -103,7 +103,7 @@ _FUNCTION_DECLARATION_MAP: Dict[str, types.FunctionDeclaration] = {
     "read_file": types.FunctionDeclaration(
         name="read_file",
         description=(
-            "Membaca isi berkas teks/kode (seperti .py, .js, .json, .yaml, .log) atau mengumpankan berkas media native (seperti .png, .jpg, .webp) ke model. "
+            "Membaca isi berkas text/kode (seperti .py, .js, .json, .yaml, .log) atau mengumpankan berkas media native (seperti .png, .jpg, .webp) ke model. "
             "Gunakan start_line dan end_line secara spesifik untuk berkas besar agar menghemat kapasitas token. Wajib dipanggil sebelum menganalisis isi berkas."
         ),
         parameters=_object_schema(
@@ -152,17 +152,29 @@ _FUNCTION_DECLARATION_MAP: Dict[str, types.FunctionDeclaration] = {
     "write_file": types.FunctionDeclaration(
         name="write_file",
         description=(
-            "Menulis atau menambahkan konten teks ke sebuah berkas di workspace. "
+            "Menulis atau menambahkan konten text ke sebuah berkas di workspace. "
             "Gunakan mode 'overwrite' untuk mengganti seluruh isi berkas, atau 'append' untuk menambahkan ke akhir berkas. "
-            "Path relatif diselesaikan terhadap direktori workspace terminal. Gunakan ini untuk menulis ke note.md atau berkas teks lainnya."
+            "Path relatif diselesaikan terhadap direktori workspace terminal. Gunakan ini untuk menulis ke note.md atau berkas text lainnya."
         ),
         parameters=_object_schema(
             properties={
                 "file_path": _string_schema("Path berkas tujuan (relatif terhadap workspace atau absolut)."),
-                "content": _string_schema("Konten teks yang akan ditulis ke berkas."),
+                "content": _string_schema("Konten text yang akan ditulis ke berkas."),
                 "mode": _string_schema("Mode penulisan: 'overwrite' (default) mengganti seluruh isi, 'append' menambahkan ke akhir.", enum=["overwrite", "append"]),
             },
             required=["file_path", "content"],
+        ),
+    ),
+    "Ellen": types.FunctionDeclaration(
+        name="Ellen",
+        description=(
+            "Ellen adalah sub-agent yang menjadi assistant pribadi kamu yang memiliki kemampuan reasoning lebih tinggi dan akses ke database internal, kamu bisa memintanya untuk mengerjakan sesuatu atau mencari tau sesuatu, Ellen memiliki banyak worker yang bekerja di domain spesifik untuk tugas spesifik."
+        ),
+        parameters=_object_schema(
+            properties={
+                "input": _string_schema("perintah yang akan di lakukan oleh ellen bisa berupa pertanyaan atau perintah, isi dengan instruksi yang jelas, singkat dan tidak ambigu")
+            },
+            required=["input"],
         ),
     ),
 }
@@ -174,7 +186,12 @@ def build_function_declaration_tools(tools: Optional[list]) -> List[types.Tool]:
         name = str(getattr(fn, "__name__", "") or "").strip()
         if not name:
             continue
-        declaration = _FUNCTION_DECLARATION_MAP.get(name)
+        declaration = _FUNCTION_DECLARATION_MAP.get(name) or _FUNCTION_DECLARATION_MAP.get(name.lower())
+        if declaration is None:
+            for k, v in _FUNCTION_DECLARATION_MAP.items():
+                if k.lower() == name.lower():
+                    declaration = v
+                    break
         if declaration is None:
             logger.warning("[TOOLS] Missing manual declaration for tool '%s'", name)
             continue

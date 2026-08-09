@@ -39,11 +39,11 @@ def classify_media(filename: str = "", content_type: str = "") -> Dict[str, obje
     if resolved_mime.startswith("image/") or ext in IMAGE_EXTENSIONS:
         return {"kind": "image", "mime_type": resolved_mime or "image/jpeg", "native": True, "ext": ext}
     if resolved_mime == "application/pdf" or ext in PDF_EXTENSIONS:
-        return {"kind": "document", "mime_type": "application/pdf", "native": False, "ext": ext or ".pdf"}
+        return {"kind": "document", "mime_type": "application/pdf", "native": True, "ext": ext or ".pdf"}
     if resolved_mime.startswith("audio/") or ext in AUDIO_EXTENSIONS:
-        return {"kind": "audio", "mime_type": resolved_mime or _MIME_BY_EXT.get(ext) or "audio/mpeg", "native": False, "ext": ext}
+        return {"kind": "audio", "mime_type": resolved_mime or _MIME_BY_EXT.get(ext) or "audio/mpeg", "native": True, "ext": ext}
     if resolved_mime.startswith("video/") or ext in VIDEO_EXTENSIONS:
-        return {"kind": "video", "mime_type": resolved_mime or _MIME_BY_EXT.get(ext) or "video/mp4", "native": False, "ext": ext}
+        return {"kind": "video", "mime_type": resolved_mime or _MIME_BY_EXT.get(ext) or "video/mp4", "native": True, "ext": ext}
 
     return {"kind": "document", "mime_type": resolved_mime or "application/octet-stream", "native": False, "ext": ext}
 
@@ -56,4 +56,13 @@ def native_inline_limit_bytes(mime_type: str) -> int:
 
 def is_native_media(kind: str, mime_type: str = "") -> bool:
     clean_kind = str(kind or "").strip().lower()
-    return clean_kind == "image"
+    clean_mime = str(mime_type or "").strip().lower()
+    if clean_kind == "image" or clean_mime.startswith("image/"):
+        return True
+    if clean_kind == "document" and clean_mime == "application/pdf":
+        return True
+    if clean_kind == "audio" or clean_mime.startswith("audio/"):
+        return True
+    if clean_kind == "video" or clean_mime.startswith("video/"):
+        return True
+    return False

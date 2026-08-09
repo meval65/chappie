@@ -1,28 +1,52 @@
-from ..agent.generation_ops import get_client_snapshot
+from src.services.agent.generation_ops import get_global_client
 from google.genai import types
-import mimetypes
+from src.config import DATABASE_DIR
+from diskcache import Cache
+import hashlib
+import os
 
 class Embedding:
     def __init__(self):
-        self.api, self.client = get_client_snapshot(self)
-        self.model = "models/gemini-embedding-2"
+        self.cache = Cache(os.path.join(DATABASE_DIR, "./cache"))
+        self.model = "gemini-embedding-2"
         self.dimension = 1536
-    
-    def vector(self, teks: str=None, image_binary: bytes = None) -> list[float]:
-        contents = []
-        if teks:
-            contents.append(types.EmbedContentInput(text=teks))
-        if image_binary:
-            contents.append(types.EmbedContentInput(image=types.ImageData(mime_type=mimetypes.guess_type(image_binary), data=image_binary)))
-            
 
-        if not contents:
-            raise ValueError("At least one of teks or image_binary must be provided.")
-        response = self.client.models.embed_content(
+    def vector(self, text: str = None, image_binary: bytes = None, mime_type: str = None) -> list[float]:
+        parts = []
+        if text:
+            parts.append(types.Part.from_text(text=text))
+        if image_binary:
+            resolved_mime = mime_type or "image/png"
+            parts.append(types.Part.from_bytes(data=image_binary, mime_type=resolved_mime))
+
+        if not parts:
+            raise ValueError("At least one of text or image_binary must be provided.")
+
+        cache_key = _build_cache_key(text, image_binary)
+        cached = self.cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        client = get_global_client()
+        if client is None:
+            raise RuntimeError("Global client belum diinisialisasi.")
+
+        response = client.models.embed_content(
             model=self.model,
-            contents=contents,
+            contents=parts,
             config=types.EmbedContentConfig(
                 output_dimensionality=self.dimension
             )
         )
-        return response.embedding
+        vec = list(response.embeddings[0].values)
+        self.cache.set(cache_key, vec)
+        return vec
+
+
+def _build_cache_key(text: str = None, image_binary: bytes = None) -> str:
+    parts = []
+    if text:
+        parts.append(f"t:{text}")
+    if image_binary:
+        parts.append(f"i:{hashlib.sha256(image_binary).hexdigest()}")
+    return "|".join(parts)

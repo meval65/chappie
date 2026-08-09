@@ -139,7 +139,7 @@ def _build_rolling_summaries_section(rolling_summaries: Optional[List[str]]) -> 
     items = items[-3:]
     if not items:
         return ""
-    lines = ["Ringkasan konteks percakapan sebelumnya:"]
+    lines = ["Ringkasan kontext percakapan sebelumnya:"]
     lines.extend(f"Ringkasan {idx}: {summary}" for idx, summary in enumerate(items, start=1))
     return block(INTERNAL_NOTE, lines)
 
