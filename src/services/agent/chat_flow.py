@@ -6,14 +6,13 @@ from google.genai import types
 
 from src.config import BOT_DISPLAY_NAME
 from src.services.agent import generation_ops, media_ops
-from src.services.agent import internal_tags as it
 from src.services.agent.image_pipeline import (
     build_user_message_parts,
     prepare_image_inputs,
     schedule_image_postprocess,
 )
 from src.services.agent.prompt_pipeline import build_prompt_state, gather_session_data, retrieve_memories
-from src.services.agent.tool_declarations import build_function_declaration_tools, _FUNCTION_DECLARATION_MAP
+from src.services.agent.tool_declarations import build_function_declaration_tools
 
 class LLMGenerationError(Exception):
     pass
@@ -33,6 +32,7 @@ def execute_chat_flow(
     request_id: str = "",
     proactive_trigger_note: Optional[str] = None,
     extra_instruction: Optional[str] = None,
+    doc_artifact_tags: Optional[List[str]] = None,
 ) -> dict:
     trace = str(request_id or "").strip()
     trace_prefix = f"[FLOW][{trace}]" if trace else "[FLOW]"
@@ -43,7 +43,6 @@ def execute_chat_flow(
         image_paths=image_paths,
         reply_image_paths=reply_image_paths,
         native_media_paths=native_media_paths,
-        document_paths=document_paths,
     )
     if (image_path or image_paths) and not prepared_images.primary_image_parts:
         raise LLMGenerationError("Gambar yang dikirim tidak bisa diproses sebagai input visual.")
@@ -51,7 +50,7 @@ def execute_chat_flow(
     session_data = gather_session_data(handler)
     logger.info("%s session gathered | history=%d", trace_prefix, len(session_data.get("history", [])))
 
-    text_memories, retrieved_media_parts = retrieve_memories(
+    text_memories = retrieve_memories(
         handler,
         user_text,
         stored_image_paths=prepared_images.stored_image_paths,
@@ -81,25 +80,20 @@ def execute_chat_flow(
         reply_visual_parts=prepared_images.reply_visual_parts,
         native_media_parts=prepared_images.native_media_parts,
         image_paths=prepared_images.stored_image_paths,
+        doc_artifact_tags=doc_artifact_tags,
     )
 
-    if retrieved_media_parts:
-        logger.info("%s injecting %d retrieved media part(s) from LTM", trace_prefix, len(retrieved_media_parts))
-        user_parts.append(types.Part(text=it.tag(it.INTERNAL_NOTE, "Gambar berikut ditemukan dari memori visual yang relevan dengan pertanyaan kamu:")))
-        user_parts.extend(retrieved_media_parts)
-
     logger.info(
-        "%s generation input ready | text_len=%d | history_images=%d | reply_visual=%d | ltm_media=%d",
+        "%s generation input ready | text_len=%d | history_images=%d | reply_visual=%d",
         trace_prefix,
         len(str(getattr(user_parts[0], "text", "") or "")),
         len(prepared_images.stored_image_paths),
         len(prepared_images.reply_visual_parts),
-        len(retrieved_media_parts),
     )
 
     include_thoughts = getattr(handler.bot_config, "include_thoughts", True)
     config = types.GenerateContentConfig(
-        system_instruction=handler.bot_config.instruction,
+        system_instruction=prompt_state.system_prompt,
         thinking_config=types.ThinkingConfig(
             thinking_level=handler.bot_config.thinking_level,
             include_thoughts=include_thoughts,

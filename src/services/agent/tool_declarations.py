@@ -165,14 +165,15 @@ _FUNCTION_DECLARATION_MAP: Dict[str, types.FunctionDeclaration] = {
             required=["file_path", "content"],
         ),
     ),
-    "Ellen": types.FunctionDeclaration(
-        name="Ellen",
+    "memory_worker": types.FunctionDeclaration(
+        name="memory_worker",
         description=(
-            "Ellen adalah sub-agent yang menjadi assistant pribadi kamu yang memiliki kemampuan reasoning lebih tinggi dan akses ke database internal, kamu bisa memintanya untuk mengerjakan sesuatu atau mencari tau sesuatu, Ellen memiliki banyak worker yang bekerja di domain spesifik untuk tugas spesifik."
+            "Sub-agent Memory Worker yang memiliki akses CRUD dan pencarian semantik ke database Long-Term Memory (LTM). "
+            "Gunakan untuk menambah, mencari, mengupdate, menghapus, atau melihat memori/media yang tersimpan di database."
         ),
         parameters=_object_schema(
             properties={
-                "input": _string_schema("perintah yang akan di lakukan oleh ellen bisa berupa pertanyaan atau perintah, isi dengan instruksi yang jelas, singkat dan tidak ambigu")
+                "input": _string_schema("Perintah atau pertanyaan yang jelas dan spesifik untuk diproses oleh Memory Worker.")
             },
             required=["input"],
         ),

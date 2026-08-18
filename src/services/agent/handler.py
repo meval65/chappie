@@ -277,6 +277,7 @@ class ChatHandler:
         user_profile_context: Optional[str] = None,
         document_paths: Optional[List[str]] = None,
         native_media_paths: Optional[List[str]] = None,
+        doc_artifact_tags: Optional[List[str]] = None,
     ) -> dict:
         req_t0 = time.perf_counter()
         request_id = uuid.uuid4().hex[:8]
@@ -309,6 +310,7 @@ class ChatHandler:
                 native_media_paths=native_media_paths,
                 request_id=request_id,
                 extra_instruction=extra_instruction,
+                doc_artifact_tags=doc_artifact_tags,
             )
             success = True
             logger.info("[CHAT][%s] process_message success", request_id)
@@ -444,4 +446,22 @@ class ChatHandler:
 
     def __del__(self):
         self.shutdown()
+
+
+class ScopedAgentHandler:
+    def __init__(self, parent_handler):
+        from google import genai
+        self._parent = parent_handler
+        self.api_keys = list(getattr(parent_handler, "api_keys", []) or [])
+        self.current_key_index = 0
+        self._client_state_lock = threading.Lock()
+        self.client = None
+        if self.api_keys:
+            try:
+                self.client = genai.Client(api_key=self.api_keys[0])
+            except Exception:
+                self.client = parent_handler.client
+
+    def __getattr__(self, name: str):
+        return getattr(self._parent, name)
 

@@ -12,7 +12,7 @@ import discord
 
 from src.app.context import BotRuntimeServices, get_runtime_services
 
-from src.config import ADMIN_DISCORD_ID, AI_WORKSPACE_DIR, ALLOWED_EXTENSIONS, BotConfig, MAX_FILE_SIZE, TEMP_INBOUND_DIR
+from src.config import ADMIN_DISCORD_ID, AI_WORKSPACE_DIR, ALLOWED_EXTENSIONS, BotConfig, MAX_FILE_SIZE
 from src.handlers.outbound_delivery import deliver_outbound_content
 from src.services.agent import ChatHandler
 from src.services.agent import internal_tags as it
@@ -193,8 +193,9 @@ async def _handle_text_message(bot, message: discord.Message) -> None:
         )
 
     reply_image_paths: list[str] = []
-    using_workspace = False
-    target_dir = TEMP_INBOUND_DIR
+    target_dir = os.path.join(AI_WORKSPACE_DIR, "inbox", "media")
+    await asyncio.to_thread(os.makedirs, target_dir, exist_ok=True)
+
     if message.reference and message.reference.resolved:
         replied = message.reference.resolved
         replied_text = str(getattr(replied, "content", "") or "").strip()
@@ -208,7 +209,7 @@ async def _handle_text_message(bot, message: discord.Message) -> None:
         reply_attachments = getattr(replied, "attachments", []) or []
         for att in reply_attachments:
             plan = _build_attachment_save_plan(
-                target_dir=TEMP_INBOUND_DIR,
+                target_dir=target_dir,
                 filename=str(att.filename or "").strip(),
                 content_type=str(att.content_type or "").strip(),
                 attachment_size=getattr(att, "size", 0),
@@ -233,18 +234,9 @@ async def _handle_text_message(bot, message: discord.Message) -> None:
     img_paths = []
     document_paths = []
     native_media_paths = []
+    doc_artifact_tags = []
     invalid_image_count = 0
     rejected_attachment_count = 0
-    
-    try:
-        workspace_dir = chat_handler.terminal_service.workspace_dir
-        target_dir = os.path.join(workspace_dir, "inbox", "media")
-        using_workspace = True
-    except Exception:
-        target_dir = TEMP_INBOUND_DIR
-        using_workspace = False
-
-    await asyncio.to_thread(os.makedirs, target_dir, exist_ok=True)
 
     for att in message.attachments:
         plan = _build_attachment_save_plan(
@@ -285,14 +277,14 @@ async def _handle_text_message(bot, message: discord.Message) -> None:
             native_media_paths.append(save_path)
 
         plan_kind = str(plan.get("kind") or "document").strip().lower()
-        artifact_type = f"workspace_{plan_kind}" if using_workspace else f"host_{plan_kind}_path"
+        artifact_type = f"workspace_{plan_kind}"
         doc_msg = (
             f'{it.tag(it.INTERNAL_ARTIFACT, save_path, {"type": artifact_type})}\n'
             f'{it.tag(it.INTERNAL_NOTE, "File user disimpan dan bisa dianalisis langsung oleh model jika formatnya didukung native.")}'
         )
-        text_input = f"{text_input}\n\n{doc_msg}".strip()
+        doc_artifact_tags.append(doc_msg)
 
-    if not text_input and not img_path:
+    if not text_input and not img_path and not document_paths:
         if invalid_image_count > 0:
             await _send_chunked(message, "Maaf, gambar yang dikirim tidak valid atau tidak bisa dibaca.")
         elif rejected_attachment_count > 0:
@@ -316,6 +308,7 @@ async def _handle_text_message(bot, message: discord.Message) -> None:
                 user_profile,
                 document_paths,
                 native_media_paths,
+                doc_artifact_tags,
             )
 
         processing_task = asyncio.create_task(run_message_process())
@@ -370,23 +363,6 @@ async def _handle_text_message(bot, message: discord.Message) -> None:
             await _send_chunked(message, answer_text)
         else:
             await _send_chunked(message, "Maaf, terjadi kesalahan saat mengirim berkas/media sisa.")
-    finally:
-        if not using_workspace:
-            for path in img_paths + document_paths:
-                try:
-                    await asyncio.to_thread(os.remove, path)
-                except Exception:
-                    pass
-            try:
-                if os.path.exists(target_dir) and not os.listdir(target_dir):
-                    await asyncio.to_thread(os.rmdir, target_dir)
-            except Exception:
-                pass
-        for path in reply_image_paths:
-            try:
-                await asyncio.to_thread(os.remove, path)
-            except Exception:
-                pass
 
 
 async def _send_to_channel_chunked(channel, text: str, is_thought: bool = False) -> None:

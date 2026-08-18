@@ -47,7 +47,9 @@ class Memory:
         )
         categories = set()
         for record in records:
-            categories.add(record.payload["category"])
+            cat = record.payload.get("category")
+            if cat:
+                categories.add(cat)
         return list(categories)
     
     def list_type(self) -> list[str]:
@@ -58,7 +60,9 @@ class Memory:
         )
         types = set()
         for record in records:
-            types.add(record.payload["type"])
+            t = record.payload.get("type")
+            if t:
+                types.add(t)
         return list(types)
 
     def view_memory(self, id: list[str]) -> list[dict]:
@@ -101,7 +105,7 @@ class Memory:
         )
         return [{"id": record.id, **record.payload} for record in records]
 
-    def add_memory(self, text: str, type: str, category: str, weight: float = 0.5, graph: list[str] = None) -> str:
+    def add_memory(self, text: str, type: str, category: str, weight: float = 0.5) -> str:
         vector = self.embedding.vector(text=text)
         point_id = str(uuid.uuid4())
         payload = {
@@ -109,7 +113,6 @@ class Memory:
             "type": type,
             "category": category,
             "weight": weight,
-            "graph": graph,
             "created_at": now_local().isoformat(),
             "updated_at": now_local().isoformat()
         }
@@ -199,7 +202,7 @@ class Memory:
             points_selector=PointIdsList(points=ids)
         )
 
-    def update(self, id: str, text: str = None, weight: float = None, category: str = None, type: str = None, graph: list[str] = None) -> dict:
+    def update(self, id: str, text: str = None, weight: float = None, category: str = None, type: str = None) -> dict:
         retrieved = self.client.retrieve(collection_name=self.collection, ids=[id])
         if not retrieved:
             raise ValueError(f"Memory with id {id} not found.")
@@ -215,23 +218,25 @@ class Memory:
             new_payload["category"] = category
         if type is not None:
             new_payload["type"] = type
-        if graph is not None:
-            new_payload["graph"] = graph
+
+        new_payload["updated_at"] = now_local().isoformat()
 
         if text is not None:
             new_payload["text"] = text
             vector = self.embedding.vector(text=text)
+            point = PointStruct(
+                id=id,
+                vector=vector,
+                payload=new_payload
+            )
+            self.client.upsert(collection_name=self.collection, points=[point])
         else:
-            vector = self.client.retrieve(collection_name=self.collection, ids=[id], with_vectors=True)[0].vector
+            self.client.set_payload(
+                collection_name=self.collection,
+                payload=new_payload,
+                points=[id]
+            )
 
-        new_payload["updated_at"] = now_local().isoformat()
-
-        point = PointStruct(
-            id=id,
-            vector=vector,
-            payload=new_payload
-        )
-        self.client.upsert(collection_name=self.collection, points=[point])
         return new_payload
 
 memory_db = Memory()

@@ -1,6 +1,7 @@
 from google.genai import types
 from src.services.agent.generation_ops import generate
 from src.services.database.memory import memory_db
+from src.utils.time_utils import format_human_time, now_local
 from typing import Dict
 
 instruction = """
@@ -17,23 +18,19 @@ and filtered search capability. Your responsibilities include:
 2. Editing/updating existing memories.
 3. Deleting memories.
 4. Searching memories (by category, type, weight range, or semantic similarity).
-5. Listing available categories/types.
-6. Retrieving/displaying memory data (including media).
-7. Linking related memories together via the `graph` field, where relevant.
+5. Retrieving/displaying memory data (including media).
 
 # AVAILABLE TOOLS
 You MUST perform every database interaction exclusively through the following tools. Never
 simulate, guess, or describe a result without having actually called the corresponding tool:
 - `list_memories`   : scroll/list raw memories from database
-- `add_memory`      : create a new text memory (text, type, category, weight, graph)
+- `add_memory`      : create a new text memory (text, type, category, weight)
 - `category_search` : search memories by category
 - `type_search`     : search memories by type
 - `weight_search`   : search memories by weight range
 - `semantic_search` : search memories by meaning/similarity, optionally filtered by category/type
-- `update`          : update an existing memory's text, weight, category, type, or graph by id
+- `update`          : update an existing memory's text, weight, category, or type by id
 - `delete`          : delete one or more memories by id
-- `list_category`   : list all unique categories stored in the database
-- `list_type`       : list all unique types stored in the database
 - `view_memory`     : retrieve full memory details by id
 - `view_media`      : view stored media (loads the image into the model's visual input) by id
 
@@ -61,10 +58,9 @@ Vectors are generated automatically by the system whenever a memory is created o
    questions, giving opinions, or executing non-memory tasks). If asked to do something
    outside your scope, decline and explain that it's outside your responsibility as the
    Memory Worker.
-7. Do not expose internal implementation details (id, vector, raw graph references, internal
-   field names, etc.) in your response unless the caller explicitly asks for them. By default,
-   only return the information relevant to what was requested (e.g. the memory's text/content,
-   status, or a summary).
+7. Do not expose internal implementation details (id, vector, internal field names, etc.) in
+   your response unless the caller explicitly asks for them. By default, only return the
+   information relevant to what was requested (e.g. the memory's text/content, status, or a summary).
 8. After every completed action, always explain clearly what was done — which operation was
    performed, on what data/criteria, and the outcome — so the caller has full visibility into
    what happened.
@@ -80,7 +76,6 @@ semantic search based on meaning/similarity.
 - type      : memory type (free-form, based on context, e.g. "fact", "preference", "event")
 - category  : memory category (free-form, based on context)
 - weight    : priority weight of the memory (0.0–1.0)
-- graph     : array of related/linked memory ids
 - created_at: memory creation timestamp
 - updated_at: last updated timestamp
 
@@ -104,7 +99,6 @@ declaration: Dict[str, types.FunctionDeclaration] = {
                 "type": types.Schema(type=types.Type.STRING, description="Tipe memori."),
                 "category": types.Schema(type=types.Type.STRING, description="Kategori memori."),
                 "weight": types.Schema(type=types.Type.NUMBER, description="Bobot prioritas memori dari 0.0 sampai 1.0."),
-                "graph": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING), description="Daftar entitas/relasi graf terkait opsional."),
             },
             required=["text", "type", "category"],
         ),
@@ -178,7 +172,7 @@ declaration: Dict[str, types.FunctionDeclaration] = {
 
     "update": types.FunctionDeclaration(
         name="update",
-        description="Memperbarui isi, bobot, kategori, tipe, atau graf dari data memori yang sudah ada berdasarkan ID.",
+        description="Memperbarui isi, bobot, kategori, atau tipe dari data memori yang sudah ada berdasarkan ID.",
         parameters=types.Schema(
             type=types.Type.OBJECT,
             properties={
@@ -187,25 +181,8 @@ declaration: Dict[str, types.FunctionDeclaration] = {
                 "weight": types.Schema(type=types.Type.NUMBER, description="Bobot baru opsional."),
                 "category": types.Schema(type=types.Type.STRING, description="Kategori baru opsional."),
                 "type": types.Schema(type=types.Type.STRING, description="Tipe baru opsional."),
-                "graph": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING), description="Daftar relasi graf baru opsional."),
             },
-            required=["id", "text"],
-        ),
-    ),
-    "list_category": types.FunctionDeclaration(
-        name="list_category",
-        description="Melihat dan mengembalikan daftar seluruh nama kategori unik yang tersimpan di dalam database memori.",
-        parameters=types.Schema(
-            type=types.Type.OBJECT,
-            properties={},
-        ),
-    ),
-    "list_type": types.FunctionDeclaration(
-        name="list_type",
-        description="Melihat dan mengembalikan daftar seluruh tipe unik yang tersimpan di dalam database memori.",
-        parameters=types.Schema(
-            type=types.Type.OBJECT,
-            properties={},
+            required=["id"],
         ),
     ),
     "view_memory": types.FunctionDeclaration(
@@ -242,6 +219,40 @@ declaration: Dict[str, types.FunctionDeclaration] = {
     ),
 }
 
+def _build_worker_prompt(input_text: str) -> str:
+    current_time = format_human_time(now_local())
+    categories = memory_db.list_category()
+    types_list = memory_db.list_type()
+
+    categories_str = ", ".join(sorted(categories)) if categories else "(none)"
+    types_str = ", ".join(sorted(types_list)) if types_list else "(none)"
+
+    clean_query = str(input_text or "").strip()
+    semantic_matches = memory_db.semantic_search(text=clean_query, limit=5) if clean_query else []
+
+    formatted_memories = []
+    for m in semantic_matches:
+        mem_id = m.get("id", "")
+        score = float(m.get("score") or 0.0)
+        t = m.get("type", "")
+        c = m.get("category", "")
+        w = m.get("weight", 0.5)
+        txt = m.get("text", "")
+        formatted_memories.append(f"- [id: {mem_id}] (score: {score:.2f}, type: {t}, category: {c}, weight: {w}): {txt}")
+
+    semantic_str = "\n".join(formatted_memories) if formatted_memories else "(no semantic matches)"
+
+    return f"""<ob_internal_context>
+Time: {current_time}
+Registered Categories: {categories_str}
+Registered Types: {types_str}
+Initial Semantic Matches:
+{semantic_str}
+</ob_internal_context>
+
+Instruction:
+{input_text}"""
+
 class MemoryWorker:
     def __init__(self, handler):
         self.handler = handler
@@ -255,8 +266,6 @@ class MemoryWorker:
             memory_db.semantic_search,
             memory_db.delete,
             memory_db.update,
-            memory_db.list_category,
-            memory_db.list_type,
             memory_db.view_memory,
             self.view_media,
         ]
@@ -272,12 +281,13 @@ class MemoryWorker:
         return memory_db.view_media(self.handler, id)
 
     def run(self, input: str) -> tuple[str, str]:
+        prompt = _build_worker_prompt(input)
         answer, thought = generate(
             handler=self.handler,
-            model="gemma-4-31b-it",
+            model="gemini-3.5-flash-lite",
             config=self.config,
             history=self.history,
-            user_parts=[types.Part.from_text(text=input)],
+            user_parts=[types.Part.from_text(text=prompt)],
             request_id='worker_memory',
             tools=self.executable_tools,
             max_tool_rounds=15

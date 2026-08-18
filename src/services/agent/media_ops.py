@@ -3,8 +3,6 @@ import os
 from typing import Dict, List, Optional
 
 from google.genai import types
-
-from src.config import HISTORY_RECENT_MEDIA_WINDOW
 from src.services.agent.internal_tags import INTERNAL_ARTIFACT, INTERNAL_NOTE, tag
 from src.services.media.native import classify_media, is_native_media
 
@@ -49,8 +47,8 @@ def build_gemini_history(history) -> List[types.Content]:
     gemini_history: List[types.Content] = []
     seen_history_media: set = set()
     history_items = list(history or [])
-    recent_start_idx = max(0, len(history_items) - max(1, int(HISTORY_RECENT_MEDIA_WINDOW)))
     tool_history_start_idx = max(0, len(history_items) - 100)
+    short_tool_window_start = max(0, len(history_items) - 6)
 
     for msg_index, msg in enumerate(history_items):
         role = msg.get("role", "user")
@@ -66,29 +64,42 @@ def build_gemini_history(history) -> List[types.Content]:
                 continue
             host_path = str(ref.get("host_path") or "").strip()
             ai_path = str(ref.get("ai_workspace_path") or "").strip()
+            ref_role = str(ref.get("role") or role).strip().lower()
+
             if ai_path and ai_path not in announced_ai_image_paths:
                 artifact_type = "workspace_image" if kind == "image" else f"workspace_{kind}"
                 content_parts.append(
                     types.Part(
                         text=(
                             f'{tag(INTERNAL_ARTIFACT, ai_path, {"type": artifact_type})}\n'
-                            f'{tag(INTERNAL_NOTE, "File ini tersedia di workspace host dan bisa diakses langsung via terminal/tool.")}'
+                            f'{tag(INTERNAL_NOTE, f"[Riwayat: File {kind} tersedia di workspace: {ai_path}]")}'
                         )
                     )
                 )
                 announced_ai_image_paths.add(ai_path)
+
             if not host_path or host_path in seen_history_media:
                 continue
+
             if not ai_path:
                 artifact_type = "host_image_path" if kind == "image" else f"host_{kind}_path"
-                content_parts.append(types.Part(text=tag(INTERNAL_ARTIFACT, host_path, {"type": artifact_type})))
-            if msg_index >= recent_start_idx and os.path.exists(host_path):
+                content_parts.append(
+                    types.Part(
+                        text=f'{tag(INTERNAL_ARTIFACT, host_path, {"type": artifact_type})}\n{tag(INTERNAL_NOTE, f"[Riwayat: {ref_role} menyertakan {kind} di {host_path}]")}'
+                    )
+                )
+
+            if ref_role == "model" and msg_index >= short_tool_window_start and os.path.exists(host_path):
                 try:
                     native_part = native_part_from_path(host_path)
                     if native_part is not None:
+                        content_parts.append(
+                            types.Part(text=tag(INTERNAL_NOTE, f"[Konteks visual aktif dari tool: {os.path.basename(host_path)}]"))
+                        )
                         content_parts.append(native_part)
                 except Exception as e:
-                    logger.warning("[MEDIA-HISTORY] Failed to load history media %s: %s", host_path, e)
+                    logger.warning("[MEDIA-HISTORY] Failed to load tool history media %s: %s", host_path, e)
+
             seen_history_media.add(host_path)
 
         if role == "model" and msg_index >= tool_history_start_idx:

@@ -8,6 +8,7 @@ from google.genai import types
 from src.services.agent import internal_tags as it
 from src.services.agent.media_ops import native_part_from_path
 from src.services.media.image_service import resize_image_if_needed, validate_image_file
+from src.services.media.native import IMAGE_EXTENSIONS
 from src.utils import normalize_image_paths
 
 logger = logging.getLogger(__name__)
@@ -28,7 +29,6 @@ def prepare_image_inputs(
     image_paths: Optional[List[str]] = None,
     reply_image_paths: Optional[List[str]] = None,
     native_media_paths: Optional[List[str]] = None,
-    document_paths: Optional[List[str]] = None,
 ) -> PreparedImageInputs:
     combined_user_text = str(user_text or "")
     primary_image_parts: List[types.Part] = []
@@ -37,10 +37,6 @@ def prepare_image_inputs(
     stored_image_paths: List[str] = []
 
     inbound_image_paths = normalize_image_paths(image_path, image_paths)
-    for doc_path in document_paths or []:
-        clean_doc = str(doc_path or "").strip()
-        if clean_doc and os.path.isfile(clean_doc) and clean_doc not in inbound_image_paths:
-            inbound_image_paths.append(clean_doc)
 
     for candidate_path in inbound_image_paths:
         if not os.path.isfile(candidate_path):
@@ -100,6 +96,7 @@ def build_user_message_parts(
     reply_visual_parts: List[types.Part],
     native_media_parts: List[types.Part],
     image_paths: List[str],
+    doc_artifact_tags: Optional[List[str]] = None,
 ) -> List[types.Part]:
     combined_text = str(user_text or "")
     media_path_lines: List[str] = []
@@ -109,6 +106,10 @@ def build_user_message_parts(
         media_path_lines.append(
             it.tag(it.INTERNAL_NOTE, "File gambar ini tersedia di workspace host dan boleh kamu akses langsung via tools yang tersedia.")
         )
+
+    for doc_tag in doc_artifact_tags or []:
+        if doc_tag and str(doc_tag).strip():
+            media_path_lines.append(str(doc_tag).strip())
 
     if media_path_lines:
         path_block = "\n".join(media_path_lines)
@@ -132,7 +133,8 @@ def schedule_image_postprocess(image_paths: Optional[List[str]], request_id: str
 
     for path in paths:
         try:
-            if os.path.isfile(path):
+            ext = os.path.splitext(path)[1].lower()
+            if os.path.isfile(path) and ext in IMAGE_EXTENSIONS:
                 resize_image_if_needed(path)
         except Exception as e:
             logger.warning("[POST-IMG][%s] Failed normalizing '%s': %s", request_id, path, e)

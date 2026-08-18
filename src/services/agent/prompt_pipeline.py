@@ -2,9 +2,7 @@ import logging
 import mimetypes
 import os
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
-
-from google.genai import types as genai_types
+from typing import Dict, List, Optional
 
 from src.services.agent.context import build_system_prompt
 from src.services.agent.workspace_context import build_workspace_snapshot
@@ -29,7 +27,7 @@ def retrieve_memories(
     handler,
     query_text: str,
     stored_image_paths: List[str] = None,
-) -> Tuple[List[Dict], List[genai_types.Part]]:
+) -> List[Dict]:
     try:
         from src.services.database.memory import memory_db
 
@@ -44,56 +42,39 @@ def retrieve_memories(
 
         clean_text = str(query_text or "").strip() or None
         if not clean_text and not image_binary:
-            return [], []
+            return []
 
         results = memory_db.semantic_search(
             text=clean_text,
             image_binary=image_binary,
             mime_type=img_mime_type,
-            limit=MAX_MEMORIES_DISPLAY + _MAX_RETRIEVED_MEDIA,
+            limit=MAX_MEMORIES_DISPLAY,
         )
 
         text_memories: List[Dict] = []
-        media_parts: List[genai_types.Part] = []
 
         for r in results:
             score = float(r.get("score") or 0)
             memory_type = str(r.get("type") or "")
 
             if memory_type == "media":
-                path = str(r.get("path") or "")
-                category = str(r.get("category") or "image/png")
-                record_id = str(r.get("id") or "")
+                continue
 
-                if path and not os.path.isfile(path):
-                    if record_id:
-                        try:
-                            memory_db.delete([record_id])
-                            logger.info("Auto-deleted dead media reference id=%s path=%s", record_id, path)
-                        except Exception:
-                            pass
-                    continue
+            if score < _SCORE_THRESHOLD_TEXT:
+                continue
 
-                if score < _SCORE_THRESHOLD_MEDIA or len(media_parts) >= _MAX_RETRIEVED_MEDIA:
-                    continue
+            if len(text_memories) >= MAX_MEMORIES_DISPLAY:
+                continue
 
-                if path and os.path.isfile(path):
-                    with open(path, "rb") as f:
-                        data = f.read()
-                    if data:
-                        media_parts.append(genai_types.Part.from_bytes(data=data, mime_type=category))
-            else:
-                if score < _SCORE_THRESHOLD_TEXT or len(text_memories) >= MAX_MEMORIES_DISPLAY:
-                    continue
-                text = str(r.get("text") or "").strip()
-                if text:
-                    text_memories.append({"summary": text})
+            text = str(r.get("text") or "").strip()
+            if text:
+                text_memories.append({"summary": text})
 
-        return text_memories, media_parts
+        return text_memories
 
     except Exception as e:
         logger.warning("retrieve_memories failed: %s", e)
-        return [], []
+        return []
 
 
 def gather_session_data(handler) -> Dict:

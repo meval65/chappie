@@ -3,6 +3,8 @@ import logging
 import os
 from typing import List
 
+from src.services.agent.generation_ops import preserve_tool_call_local
+from src.services.worker.agent.memory.agent import MemoryWorker
 
 from src.config import (
     OUTBOUND_FILE_MAX_BYTES,
@@ -400,17 +402,16 @@ def build_python_tools(handler) -> list:
             logger.error("[TOOL write_file] Failed: %s", e)
             return f"Gagal menulis file: {e}"
 
-    def Ellen(input: str) -> str:
-        _record_called_tool(handler, "Ellen")
+    def memory_worker(input: str) -> str:
+        _record_called_tool(handler, "memory_worker")
         try:
-            from src.services.agent.generation_ops import preserve_tool_call_local
-            from src.services.worker.ellen import Ellen as _EllenWorker
+            from src.services.agent.handler import ScopedAgentHandler
             with preserve_tool_call_local(handler):
-                result, _ = _EllenWorker(handler).run(input)
-                return str(result or "Ellen tidak melempar respon.")
+                result, _ = MemoryWorker(ScopedAgentHandler(handler)).run(input)
+                return str(result or "Memory Worker tidak melempar respon.")
         except Exception as e:
-            logger.error("[TOOL Ellen] Execution failed: %s", e)
-            return f"Gagal mengeksekusi sub-agent Ellen: {e}"
+            logger.error("[TOOL memory_worker] Execution failed: %s", e)
+            return f"Gagal mengeksekusi sub-agent Memory Worker: {e}"
 
     tools = [
         manage_mcp_servers,
@@ -418,7 +419,7 @@ def build_python_tools(handler) -> list:
         read_file,
         write_file,
         send_files,
-        Ellen,
+        memory_worker,
     ]
 
     logger.info("[TOOLS] Active=%s", ", ".join(getattr(fn, "__name__", "") for fn in tools) or "(none)")

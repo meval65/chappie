@@ -53,9 +53,10 @@ def resize_image_if_needed(path: str, max_dim: int = MAX_IMAGE_PIXELS) -> None:
                 logger.info(f"[IMG-RESIZE] Skip animated image: {path}")
                 return
             if max(img.size) > max_dim:
-                img_converted = img.convert("RGB")
-                img_converted.thumbnail((max_dim, max_dim), PIL.Image.LANCZOS)
                 ext = os.path.splitext(path)[1].lower()
+                target_mode = "RGBA" if ext in (".png", ".webp") and img.mode in ("RGBA", "LA", "P") else "RGB"
+                img_converted = img.convert(target_mode)
+                img_converted.thumbnail((max_dim, max_dim), PIL.Image.LANCZOS)
                 if ext in (".jpg", ".jpeg"):
                     img_converted.save(path, format="JPEG", quality=85, optimize=True)
                 elif ext == ".webp":
