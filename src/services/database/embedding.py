@@ -46,7 +46,12 @@ class Embedding:
 def _build_cache_key(text: str = None, image_binary: bytes = None) -> str:
     parts = []
     if text:
-        parts.append(f"t:{text}")
+        # Truncate to avoid huge diskcache keys (text can be 2k+ chars)
+        clean = str(text).strip()
+        if len(clean) > 2000:
+            parts.append(f"t:{hashlib.sha256(clean.encode('utf-8')).hexdigest()}")
+        else:
+            parts.append(f"t:{clean}")
     if image_binary:
         parts.append(f"i:{hashlib.sha256(image_binary).hexdigest()}")
     return "|".join(parts)

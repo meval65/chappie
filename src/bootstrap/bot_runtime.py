@@ -6,8 +6,9 @@ import signal
 import discord
 from discord.ext import commands
 
+from typing import Optional
+
 from src.app.context import attach_runtime_services, mark_startup_ready, get_runtime_services
-from src.app.state import attach_runtime_state
 from src.app.runtime import (
     handle_incoming_message,
     initialize_runtime_services,
@@ -74,7 +75,6 @@ class Chappie(commands.Bot):
         print("[STARTUP] Initializing core services...")
         services = await asyncio.to_thread(initialize_runtime_services)
         attach_runtime_services(self, services)
-        attach_runtime_state(self)
 
         chat_handler = services.chat_handler
         print("[STARTUP] Services ready.")
@@ -105,7 +105,29 @@ class Chappie(commands.Bot):
         async def include_thoughts_command(interaction: discord.Interaction, enabled: bool):
             await self._update_include_thoughts_setting(interaction, enabled)
 
+        @self.tree.command(name="model", description="Lihat atau ubah model AI yang aktif")
+        @discord.app_commands.describe(
+            action="Pilih 'info' untuk melihat model atau 'set' untuk mengubah",
+            name="Nama model baru (jika action='set')",
+        )
+        @discord.app_commands.choices(action=[
+            discord.app_commands.Choice(name="info", value="info"),
+            discord.app_commands.Choice(name="set", value="set"),
+        ])
+        async def model_command(interaction: discord.Interaction, action: str, name: Optional[str] = None):
+            await self._handle_model_command(interaction, action, name)
 
+        @self.tree.command(name="memory", description="Lihat atau cari rekaman di database Long Term Memory (LTM)")
+        @discord.app_commands.describe(
+            action="Pilih 'list' untuk memori terbaru atau 'search' untuk pencarian semantik",
+            query="Kata kunci pencarian (jika action='search')",
+        )
+        @discord.app_commands.choices(action=[
+            discord.app_commands.Choice(name="list", value="list"),
+            discord.app_commands.Choice(name="search", value="search"),
+        ])
+        async def memory_command(interaction: discord.Interaction, action: str, query: Optional[str] = None):
+            await self._handle_memory_command(interaction, action, query)
 
         await self.tree.sync()
 
@@ -159,7 +181,62 @@ class Chappie(commands.Bot):
             logger.error("Failed to update include thoughts setting: %s", e)
             await interaction.response.send_message(f"Gagal mengubah pengaturan tampilan proses berpikir: {e}", ephemeral=True)
 
+    async def _handle_model_command(self, interaction: discord.Interaction, action: str, name: Optional[str] = None) -> None:
+        admin_id = str(ADMIN_DISCORD_ID or "").strip()
+        services = get_runtime_services(self)
+        bot_config = services.bot_config
+        chat_handler = services.chat_handler
 
+        if action == "info" or not name:
+            msg = f"**Model Aktif saat ini:**\n- Chat Model: `{chat_handler.chat_model_name}`\n- Background Model: `{chat_handler.background_model_name}`"
+            await interaction.response.send_message(msg)
+            return
+
+        if admin_id and str(interaction.user.id) != admin_id:
+            await interaction.response.send_message("Akses ditolak. Hanya owner yang dapat mengubah model.", ephemeral=True)
+            return
+
+        clean_name = str(name).strip()
+        await asyncio.to_thread(bot_config.set_chat_model, clean_name)
+        await asyncio.to_thread(chat_handler._refresh_llm_runtime_config)
+        await interaction.response.send_message(f"Chat model berhasil diubah menjadi `{clean_name}`!")
+
+    async def _handle_memory_command(self, interaction: discord.Interaction, action: str, query: Optional[str] = None) -> None:
+        await interaction.response.defer(ephemeral=True)
+        try:
+            from src.services.database.memory import memory_db
+            if action == "search":
+                if not query or not query.strip():
+                    await interaction.followup.send("Parameter query harus diisi untuk melakukan pencarian memori.", ephemeral=True)
+                    return
+                results = await asyncio.to_thread(memory_db.semantic_search, text=query.strip(), limit=5)
+                if not results:
+                    await interaction.followup.send(f"Tidak ada memori yang cocok dengan `{query}`.", ephemeral=True)
+                    return
+                lines = [f"**Hasil Pencarian Memori (`{query}`):**"]
+                for r in results:
+                    score = float(r.get("score") or 0.0)
+                    txt = str(r.get("text") or r.get("path") or "").strip()
+                    cat = r.get("category", "")
+                    typ = r.get("type", "")
+                    lines.append(f"- `[{typ}/{cat}]` ({score:.2f}): {txt[:120]}")
+                await interaction.followup.send("\n".join(lines), ephemeral=True)
+            else:
+                memories = await asyncio.to_thread(memory_db.list_memories, limit=10)
+                if not memories:
+                    await interaction.followup.send("Database LTM masih kosong.", ephemeral=True)
+                    return
+                lines = ["**10 Rekaman Memori Terakhir:**"]
+                for m in memories:
+                    txt = str(m.get("text") or m.get("path") or "").strip()
+                    cat = m.get("category", "")
+                    typ = m.get("type", "")
+                    mid = str(m.get("id", ""))[:8]
+                    lines.append(f"- `{mid}` `[{typ}/{cat}]`: {txt[:100]}")
+                await interaction.followup.send("\n".join(lines), ephemeral=True)
+        except Exception as e:
+            logger.error("Failed executing /memory command: %s", e)
+            await interaction.followup.send(f"Gagal mengakses memori: {e}", ephemeral=True)
 
     async def _confirm_purge(self, interaction: discord.Interaction) -> None:
         admin_id = str(ADMIN_DISCORD_ID or "").strip()
@@ -189,7 +266,7 @@ class Chappie(commands.Bot):
         view.add_item(cancel)
 
         await interaction.response.send_message(
-            "⚠️ Ini akan menghapus TOTAL: session percakapan, runtime cache, memori jangka panjang (koleksi `memory` + `analyze`), dan profil user (`user.md`).\nTindakan tidak dapat dibatalkan. Yakin?",
+            "⚠️ Ini akan menghapus TOTAL: session percakapan, runtime cache, dan seluruh isi database memori (LTM).\nTindakan tidak dapat dibatalkan. Yakin?",
             view=view,
             ephemeral=True,
         )
@@ -228,10 +305,11 @@ class Chappie(commands.Bot):
 
             await asyncio.to_thread(clear_runtime_files)
 
-
+            from src.services.database.memory import memory_db
+            await asyncio.to_thread(memory_db.clear)
 
             await interaction.followup.send(
-                "Seluruh data dibersihkan total: session, runtime cache, memori jangka panjang, dan profil user.",
+                "Seluruh data dibersihkan total: session, runtime cache, dan database memori (LTM).",
                 ephemeral=True,
             )
         except Exception as e:

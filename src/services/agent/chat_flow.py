@@ -58,7 +58,6 @@ def execute_chat_flow(
 
     prompt_state = build_prompt_state(
         handler,
-        query_text=user_text,
         user_profile_context=user_profile_context,
         session_data=session_data,
         relevant_memories=text_memories,

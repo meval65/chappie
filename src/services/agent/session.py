@@ -17,14 +17,13 @@ from src.utils.time_utils import format_human_time, now_local
 logger = logging.getLogger(__name__)
 ROLLING_SUMMARY_LIMIT = 5
 
-_PERSISTED_EXTRA_METADATA_KEYS = set()
-
 class SessionManager:
     def __init__(self, max_history: int = MAX_HISTORY_LEN, session_dir: Optional[str] = None):
         self.session_data: deque = deque()
         self.meta_data: Dict[str, Any] = {}
         self.rolling_summaries: List[Dict[str, Any]] = []
         self._next_rolling_summary_order = 0
+        self.active_cwd: str = ""
         self.lock = threading.RLock()
 
         self.MAX_HISTORY = max_history
@@ -44,6 +43,21 @@ class SessionManager:
         if not self._is_loaded:
             self._load_session()
         return self.session_data
+
+    def get_active_cwd(self) -> str:
+        with self.get_lock():
+            if not self._is_loaded:
+                self._load_session()
+            return self.active_cwd
+
+    def set_active_cwd(self, cwd: str):
+        with self.get_lock():
+            if not self._is_loaded:
+                self._load_session()
+            clean = str(cwd or "").strip()
+            if clean != self.active_cwd:
+                self.active_cwd = clean
+                self._save_session_to_disk()
 
     def get_metadata(self, key: str, default: Any = None) -> Any:
         if not self._is_loaded:
@@ -238,20 +252,14 @@ class SessionManager:
 
     def _handle_history_limit(self) -> List[Dict]:
         extracted = []
-        removed_count = 0
         if len(self.session_data) > self.MAX_HISTORY:
-            for _ in range(self.HISTORY_SUMMARY_MIN_EXTRACT):
+            excess = len(self.session_data) - self.MAX_HISTORY
+            batch_size = max(2, min(6, excess + 2))
+            while len(extracted) < batch_size and len(self.session_data) > 0:
                 item = self._pop_oldest_message()
-                if item is not None:
-                    extracted.append(item)
-                    removed_count += 1
-        while len(self.session_data) > self.MAX_HISTORY:
-            item = self._pop_oldest_message()
-            if item is None:
-                break
-            extracted.append(item)
-            removed_count += 1
-
+                if item is None:
+                    break
+                extracted.append(item)
         return extracted
 
     def _update_interaction_time(self, interaction_source: str = "user"):
@@ -304,19 +312,14 @@ class SessionManager:
             except ValueError:
                 pass
 
-        extra_meta = data.get("meta", {})
-        if isinstance(extra_meta, dict):
-            for k, v in extra_meta.items():
-                if not isinstance(k, str) or k not in _PERSISTED_EXTRA_METADATA_KEYS:
-                    continue
-                meta[k] = v
-
+        self.active_cwd = str(data.get("active_cwd") or "").strip()
         return meta
 
     def _init_empty_session(self):
         self.session_data.clear()
         self.rolling_summaries = []
         self._next_rolling_summary_order = 0
+        self.active_cwd = ""
         self.meta_data = {
             "last_user_interaction": None,
         }
@@ -324,30 +327,13 @@ class SessionManager:
     def _save_session_to_disk(self):
         try:
             last_user_int = self.meta_data.get("last_user_interaction")
-
-            core_keys = {
-                "last_user_interaction",
-            }
-            extra_meta = {}
-            for k, v in self.meta_data.items():
-                if k in core_keys:
-                    continue
-                if k not in _PERSISTED_EXTRA_METADATA_KEYS:
-                    continue
-                if isinstance(v, datetime.datetime):
-                    extra_meta[k] = v.isoformat()
-                elif isinstance(v, (str, int, float, bool, list, dict)) or v is None:
-                    extra_meta[k] = v
-
             data = {
                 "last_user_interaction_ts": last_user_int.isoformat() if isinstance(last_user_int, datetime.datetime) else None,
-                "meta": extra_meta,
+                "active_cwd": self.active_cwd,
                 "rolling_summaries": [{"order": item["order"], "text": item["text"]} for item in self.rolling_summaries],
                 "history": list(self.session_data),
             }
-
             self._atomic_write(self.SESSION_FILE, data)
-
         except Exception as e:
             logger.error(f"Save error: {e}")
 

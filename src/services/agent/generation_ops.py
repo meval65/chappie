@@ -41,12 +41,15 @@ def preserve_tool_call_local(handler):
     try:
         yield
     finally:
+        staged_in_scope = list(getattr(local_obj, "native_media_inputs", []) or [])
         if saved["called_tools"] is not None:
             local_obj.called_tools = saved["called_tools"]
         if saved["tool_history"] is not None:
             local_obj.tool_history = saved["tool_history"]
         if saved["native_media_inputs"] is not None:
-            local_obj.native_media_inputs = saved["native_media_inputs"]
+            local_obj.native_media_inputs = list(saved["native_media_inputs"]) + staged_in_scope
+        else:
+            local_obj.native_media_inputs = staged_in_scope
         if saved["last_terminal_cwd"] is not None:
             local_obj.last_terminal_cwd = saved["last_terminal_cwd"]
         if saved["request_bridge"] is not None:
@@ -165,23 +168,6 @@ def _has_malformed_function_call_response(response) -> bool:
         return False
     return False
 
-def _get_pending_outbound_snapshot(handler) -> dict:
-    media_count = 0
-    file_count = 0
-    try:
-        with handler._outbound_media_lock:
-            media_count = len(getattr(handler, "_pending_outbound_media", []) or [])
-    except Exception:
-        media_count = 0
-    try:
-        with handler._outbound_file_lock:
-            file_count = len(getattr(handler, "_pending_outbound_files", []) or [])
-    except Exception:
-        file_count = 0
-    return {
-        "media_count": int(media_count),
-        "file_count": int(file_count),
-    }
 
 
 def _cancel_event(handler):
@@ -275,18 +261,11 @@ def rotate_api_key(handler) -> bool:
         return False
 
 def call_background_generate_content(handler, contents: list, config=None):
-    models = [str(m).strip() for m in (getattr(handler, "background_model_candidates", []) or []) if str(m).strip()]
-    if not models:
-        single_model = str(getattr(handler, "background_model_name", "")).strip()
-        if single_model:
-            models = [single_model]
-    if not models:
-        raise ValueError("No background models configured")
-
     attempt = 0
-    while True:
+    total_keys = len(getattr(handler, "api_keys", []) or [])
+    max_attempts = max(2, total_keys * 2)
+    while attempt < max_attempts:
         model = select_background_model_for_attempt(handler)
-        request_key_index = int(handler.current_key_index)
         try:
             request_key_index, request_client = get_client_snapshot(handler)
             response = request_client.models.generate_content(
@@ -318,6 +297,9 @@ def call_background_generate_content(handler, contents: list, config=None):
                 )
                 raise
 
+            if attempt + 1 >= max_attempts:
+                raise
+
             if handle_api_error_retry(rotate_api_key_fn=lambda: rotate_api_key(handler)):
                 _raise_if_cancelled(handler)
                 attempt += 1
@@ -325,6 +307,21 @@ def call_background_generate_content(handler, contents: list, config=None):
 
             _sleep_or_cancel(handler, 2.0)
             attempt += 1
+
+def _sanitize_resume_history(contents: List[types.Content]) -> List[types.Content]:
+    if not contents:
+        return []
+    cleaned = list(contents)
+    while cleaned:
+        last = cleaned[-1]
+        role = getattr(last, "role", "")
+        parts = getattr(last, "parts", []) or []
+        has_unanswered_fc = role == "model" and any(getattr(p, "function_call", None) is not None for p in parts)
+        if has_unanswered_fc:
+            cleaned.pop()
+        else:
+            break
+    return cleaned
 
 def generate(
     handler,
@@ -336,8 +333,6 @@ def generate(
     tools: Optional[list] = None,
     max_tool_rounds: int = 15,
 ) -> tuple[str, str]:
-    """Returns (answer_text, thought_text). thought_text may be empty."""
-    fallback_reason: Optional[str] = None
     trace = str(request_id or "").strip()
     trace_prefix = f"[GEN][{trace}]" if trace else "[GEN]"
     logger.info("%s generate start | history=%d | user_parts=%d", trace_prefix, len(history or []), len(user_parts or []))
@@ -345,16 +340,19 @@ def generate(
     handler._tool_call_local.called_tools = set()
     handler._tool_call_local.tool_history = []
     handler._tool_call_local.native_media_inputs = []
-    handler._tool_call_local.last_terminal_cwd = ""
+    if not getattr(handler._tool_call_local, "last_terminal_cwd", ""):
+        handler._tool_call_local.last_terminal_cwd = getattr(handler.session_manager, "get_active_cwd", lambda: "")()
     gen_t0 = time.perf_counter()
     attempt = 0
-    tool_rounds = 0
+    total_keys = len(getattr(handler, "api_keys", []) or [])
+    max_attempts = max(2, total_keys * 2)
     remote_calls = 0
     accumulated_thoughts: List[str] = []
     accumulated_contents: List[types.Content] = []
     pending_parts = user_parts
     try:
-        while True:
+        while attempt < max_attempts:
+            tool_rounds = 0
             bridge = getattr(handler._tool_call_local, "request_bridge", None)
             if _is_cancelled(handler):
                 logger.warning("%s Request cancelled by user", trace_prefix)
@@ -362,15 +360,16 @@ def generate(
 
             att_t0 = time.perf_counter()
             request_key_index = int(handler.current_key_index)
-            logger.info("%s attempt=%d | model=%s | key=%d", trace_prefix, attempt + 1, model, request_key_index + 1)
+            logger.info("%s attempt=%d/%d | model=%s | key=%d", trace_prefix, attempt + 1, max_attempts, model, request_key_index + 1)
 
             try:
                 if not any(getattr(c, "role", "") == "model" for c in accumulated_contents):
                     accumulated_contents = []
 
                 request_key_index, request_client = get_client_snapshot(handler)
-                resume_history = accumulated_contents if accumulated_contents else history
-                logger.info("%s create_chat (resume=%s)", trace_prefix, bool(accumulated_contents))
+                sanitized_history = _sanitize_resume_history(accumulated_contents)
+                resume_history = sanitized_history if sanitized_history else history
+                logger.info("%s create_chat (resume=%s)", trace_prefix, bool(sanitized_history))
                 chat = request_client.chats.create(
                     model=model,
                     history=resume_history,
@@ -388,20 +387,17 @@ def generate(
 
                     tool_rounds += 1
                     if tool_rounds > max_tool_rounds:
-                        fallback_reason = (
-                            f"model terus mengeluarkan tool call tanpa final response setelah {max_tool_rounds} putaran"
-                        )
                         logger.error("%s tool round limit exceeded", trace_prefix)
                         raise RuntimeError("tool_round_limit_exceeded")
 
                     logger.info("%s round=%d send_message", trace_prefix, tool_rounds)
                     pending_parts_list = list(pending_parts)
-                    if not accumulated_contents or accumulated_contents[-1].role != "user" or accumulated_contents[-1].parts != pending_parts_list:
-                        accumulated_contents.append(types.Content(role="user", parts=pending_parts_list))
                     stream_result = _complete_chat_response(
                         chat,
                         pending_parts,
                     )
+                    if not accumulated_contents or accumulated_contents[-1].role != "user" or accumulated_contents[-1].parts != pending_parts_list:
+                        accumulated_contents.append(types.Content(role="user", parts=pending_parts_list))
                     function_calls = list(stream_result.get("function_calls") or [])
                     round_thought = str(stream_result.get("thought_text") or "").strip()
                     if round_thought:
@@ -493,8 +489,14 @@ def generate(
                     staged_native_parts = _consume_staged_native_media_parts(handler, "native_media_inputs")
                     if staged_native_parts:
                         logger.info("%s round=%d sending %d staged native media part(s) in next turn", trace_prefix, tool_rounds, len(staged_native_parts))
-                        pending_parts = staged_native_parts
-                        pending_parts.append(types.Part(text="[Sistem: Berikut adalah file media yang Anda minta untuk dianalisis.]"))
+                        if stream_result.get("text"):
+                            accumulated_contents.append(
+                                types.Content(
+                                    role="model",
+                                    parts=[types.Part.from_text(text=str(stream_result.get("text")))],
+                                )
+                            )
+                        pending_parts = staged_native_parts + [types.Part(text="[Sistem: Berikut adalah file media yang Anda minta untuk dianalisis.]")]
                         continue
 
                     if response_text:
@@ -549,30 +551,34 @@ def generate(
                     _format_clean_error(e),
                 )
 
-                if "tool_round_limit_exceeded" in error_msg:
-                    logger.error(
-                        "%s tool loop exceeded safe rounds, falling back without tools.",
-                        trace_prefix,
-                    )
-                    fallback_reason = fallback_reason or "model terus mengulang tool call tanpa final response"
+                needs_fallback = (
+                    "tool_round_limit_exceeded" in error_msg
+                    or "malformed_function_call" in error_msg
+                    or status_code == 400
+                    or reason_code == "invalid_argument"
+                )
+                if needs_fallback:
+                    logger.error("%s tool execution failed (%s), running fallback without tools", trace_prefix, _format_clean_error(e))
+                    try:
+                        fallback_config = types.GenerateContentConfig(
+                            system_instruction=getattr(config, "system_instruction", None),
+                            thinking_config=getattr(config, "thinking_config", None),
+                        )
+                        fallback_resp = request_client.models.generate_content(
+                            model=model,
+                            contents=[*history, types.Content(role="user", parts=user_parts)],
+                            config=fallback_config,
+                        )
+                        f_thought, f_answer = _extract_response_text_parts(fallback_resp)
+                        clean_answer = strip_internal_markup(f_answer)
+                        if clean_answer:
+                            all_thoughts = _merge_text_segments([*accumulated_thoughts, f_thought])
+                            return clean_answer, all_thoughts
+                    except Exception as fallback_err:
+                        logger.error("%s fallback without tools failed: %s", trace_prefix, fallback_err)
                     break
 
-                if "malformed_function_call" in error_msg:
-                    logger.error(
-                        "%s malformed function call, falling back without tools.",
-                        trace_prefix,
-                    )
-                    fallback_reason = "model mengirim malformed function call pada request tools"
-                    break
-
-                status_code = int(classified.get("status_code") or 0)
-                reason_code = str(classified.get("reason_code") or "")
-                if status_code == 400 or reason_code == "invalid_argument":
-                    logger.error(
-                        "%s model rejected tools, falling back without tools.",
-                        trace_prefix,
-                    )
-                    fallback_reason = "model menolak pemanggilan tools pada request ini"
+                if attempt + 1 >= max_attempts:
                     break
 
                 if handle_api_error_retry(rotate_api_key_fn=lambda: rotate_api_key(handler)):
@@ -592,6 +598,5 @@ def generate(
     finally:
         handler._tool_call_local.called_tools = set()
         handler._tool_call_local.native_media_inputs = []
-        handler._tool_call_local.last_terminal_cwd = ""
 
     return "", ""

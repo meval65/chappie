@@ -48,7 +48,6 @@ def build_gemini_history(history) -> List[types.Content]:
     seen_history_media: set = set()
     history_items = list(history or [])
     tool_history_start_idx = max(0, len(history_items) - 100)
-    short_tool_window_start = max(0, len(history_items) - 6)
 
     for msg_index, msg in enumerate(history_items):
         role = msg.get("role", "user")
@@ -89,17 +88,6 @@ def build_gemini_history(history) -> List[types.Content]:
                     )
                 )
 
-            if ref_role == "model" and msg_index >= short_tool_window_start and os.path.exists(host_path):
-                try:
-                    native_part = native_part_from_path(host_path)
-                    if native_part is not None:
-                        content_parts.append(
-                            types.Part(text=tag(INTERNAL_NOTE, f"[Konteks visual aktif dari tool: {os.path.basename(host_path)}]"))
-                        )
-                        content_parts.append(native_part)
-                except Exception as e:
-                    logger.warning("[MEDIA-HISTORY] Failed to load tool history media %s: %s", host_path, e)
-
             seen_history_media.add(host_path)
 
         if role == "model" and msg_index >= tool_history_start_idx:
@@ -107,8 +95,12 @@ def build_gemini_history(history) -> List[types.Content]:
             if turn_tools:
                 tool_notes = ["Riwayat eksekusi tool pada putaran ini:"]
                 for t in turn_tools:
+                    name = str(t.get("name") or "unknown").strip()
+                    args_summary = " ".join(str(t.get("args") or "").split())[:80]
+                    raw_out = " ".join(str(t.get("output") or "").split()).strip()
+                    out_summary = f"{raw_out[:120]}..." if len(raw_out) > 120 else raw_out
                     tool_notes.append(
-                        f"- Tool: {t.get('name')} | args: {t.get('args')} -> output: {t.get('output')}"
+                        f"- Tool {name}({args_summary}) -> {out_summary}"
                     )
                 content_parts.append(types.Part(text=tag(INTERNAL_NOTE, "\n".join(tool_notes))))
 

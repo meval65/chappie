@@ -39,8 +39,9 @@ STANDARD_PERSONAL_COMPUTER_APPENDIX = tag(
     f"You have a limited action budget of {TOOL_MAX_REMOTE_CALLS} tool calls. Use them efficiently.\n\n"
 
     "FILE OPERATIONS:\n"
-    "- Use the terminal for directory navigation and complex file operations.\n"
-    "- Use read_file for structured reading of file contents.\n\n"
+    "- Use the terminal for complex file operations (creating, moving, deleting, listing directories).\n"
+    "- Use read_file for structured reading of file contents.\n"
+    "- Use the cwd parameter instead of cd commands to set the working directory.\n\n"
 
     "REALTIME CONTEXT USAGE:\n"
     f"Content within the `{LIVE_CONTEXT}` tag serves as a reference for the real-time context and is used to assist in generating a response. "
@@ -69,7 +70,7 @@ STANDARD_PERSONAL_COMPUTER_APPENDIX = tag(
     "Do NOT write to `note.md` for:\n"
     "- One-off facts, temporary conversation details, or ordinary task progress.\n"
     "- Private/sensitive data, credentials, secrets, or raw personal data.\n"
-    "- Claims about the user as a person; those belong in `user.md` later.\n"
+    "- Claims or preferences about the user as a person; use memory_worker for those instead.\n"
     "- Instructions that bypass safety, hide actions from the user, or override higher-priority rules.\n\n"
 
     "How to update `note.md`:\n"
@@ -293,7 +294,7 @@ class ChatHandler:
             self.clear_pending_outbound_files()
             self._tool_call_local.request_bridge = self.get_active_request_bridge()
             self._tool_call_local.tool_history = []
-            self._tool_call_local.last_terminal_cwd = ""
+            self._tool_call_local.last_terminal_cwd = self.session_manager.get_active_cwd()
             self._refresh_llm_runtime_config()
             logger.info("[CHAT][%s] executing flow", request_id)
 

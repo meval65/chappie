@@ -22,7 +22,6 @@ class PromptState:
     system_context: str
     system_prompt: str
 
-
 def retrieve_memories(
     handler,
     query_text: str,
@@ -43,6 +42,20 @@ def retrieve_memories(
         clean_text = str(query_text or "").strip() or None
         if not clean_text and not image_binary:
             return []
+
+        if not image_binary and clean_text:
+            stopwords = {
+                "halo", "hai", "hei", "hello", "hi", "hey", "p",
+                "ok", "oke", "okay", "siap", "lanjut", "next", "makasih", "terima kasih",
+                "thanks", "thank you", "thx", "iya", "ya", "yes", "yep", "sip", "yup",
+                "tes", "test", "testing", "pagi", "siang", "sore", "malam",
+                "kenapa", "mengapa", "gimana", "bagaimana", "apa", "apaan", "siapa",
+            }
+            words = clean_text.lower().split()
+            if len(words) <= 2 and all(w.strip(".,!?") in stopwords for w in words):
+                return []
+            if len(clean_text) < 4:
+                return []
 
         results = memory_db.semantic_search(
             text=clean_text,
@@ -88,7 +101,6 @@ def gather_session_data(handler) -> Dict:
 
 def build_prompt_state(
     handler,
-    query_text: str,
     user_profile_context: Optional[str] = None,
     session_data: Optional[Dict] = None,
     relevant_memories: Optional[List[Dict]] = None,

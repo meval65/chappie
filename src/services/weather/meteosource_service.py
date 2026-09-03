@@ -188,7 +188,7 @@ class MeteosourceWeatherService:
                 "User-Agent": "Chappie/1.0",
             },
         )
-        with urllib.request.urlopen(request, timeout=15) as response:
+        with urllib.request.urlopen(request, timeout=3) as response:
             body = response.read()
             if str(response.headers.get("Content-Encoding") or "").strip().lower() == "gzip":
                 body = gzip.decompress(body)

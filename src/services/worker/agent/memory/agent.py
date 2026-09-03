@@ -191,9 +191,9 @@ declaration: Dict[str, types.FunctionDeclaration] = {
         parameters=types.Schema(
             type=types.Type.OBJECT,
             properties={
-                "id": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING), description="Daftar ID point memori yang ingin dilihat."),
+                "ids": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING), description="Daftar ID point memori yang ingin dilihat."),
             },
-            required=["id"],
+            required=["ids"],
         ),
     ),
     "list_memories": types.FunctionDeclaration(
@@ -212,23 +212,32 @@ declaration: Dict[str, types.FunctionDeclaration] = {
         parameters=types.Schema(
             type=types.Type.OBJECT,
             properties={
-                "id": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING), description="Daftar ID point memori media yang ingin dilihat."),
+                "ids": types.Schema(type=types.Type.ARRAY, items=types.Schema(type=types.Type.STRING), description="Daftar ID point memori media yang ingin dilihat."),
             },
-            required=["id"],
+            required=["ids"],
         ),
     ),
 }
 
 def _build_worker_prompt(input_text: str) -> str:
     current_time = format_human_time(now_local())
-    categories = memory_db.list_category()
-    types_list = memory_db.list_type()
+    try:
+        categories = memory_db.list_category()
+    except Exception:
+        categories = []
+    try:
+        types_list = memory_db.list_type()
+    except Exception:
+        types_list = []
 
     categories_str = ", ".join(sorted(categories)) if categories else "(none)"
     types_str = ", ".join(sorted(types_list)) if types_list else "(none)"
 
     clean_query = str(input_text or "").strip()
-    semantic_matches = memory_db.semantic_search(text=clean_query, limit=5) if clean_query else []
+    try:
+        semantic_matches = memory_db.semantic_search(text=clean_query, limit=5) if clean_query else []
+    except Exception:
+        semantic_matches = []
 
     formatted_memories = []
     for m in semantic_matches:
@@ -271,20 +280,47 @@ class MemoryWorker:
         ]
         self.config = types.GenerateContentConfig(
             system_instruction=instruction,
-            tools=list(declaration.values()),
+            tools=[types.Tool(function_declarations=list(declaration.values()))],
             thinking_config=types.ThinkingConfig(
                 thinking_level="high"
             )
         )
 
-    def view_media(self, id: list) -> list:
-        return memory_db.view_media(self.handler, id)
+    def view_media(self, ids: list) -> list:
+        infos = memory_db.view_media(ids=ids)
+        try:
+            staged = getattr(self.handler._tool_call_local, "native_media_inputs", None)
+            if not isinstance(staged, list):
+                staged = []
+            import os
+            for info in infos:
+                if info.get("status") != "ready":
+                    continue
+                abs_path = info.get("path", "")
+                if not abs_path or not os.path.exists(abs_path):
+                    continue
+                try:
+                    with open(abs_path, "rb") as f:
+                        media_bytes = f.read()
+                    staged.append({
+                        "data": media_bytes,
+                        "mime_type": info.get("mime_type", "image/png"),
+                        "kind": "image",
+                        "path": abs_path,
+                    })
+                    info["status"] = "gambar berhasil di load"
+                except Exception as e:
+                    info["status"] = f"gagal load: {e}"
+            self.handler._tool_call_local.native_media_inputs = staged
+        except Exception:
+            pass
+        return infos
 
     def run(self, input: str) -> tuple[str, str]:
         prompt = _build_worker_prompt(input)
         answer, thought = generate(
             handler=self.handler,
-            model="gemini-3.5-flash-lite",
+            model=self.handler.background_model_name,
             config=self.config,
             history=self.history,
             user_parts=[types.Part.from_text(text=prompt)],

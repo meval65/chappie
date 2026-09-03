@@ -45,6 +45,16 @@ def _string_array_schema(description: str = "") -> types.Schema:
     return types.Schema(**kwargs)
 
 
+def _boolean_schema(description: str = "") -> types.Schema:
+    kwargs = {
+        "type": types.Type.BOOLEAN,
+        "nullable": False,
+    }
+    if description:
+        kwargs["description"] = description
+    return types.Schema(**kwargs)
+
+
 def _object_schema(properties: Dict[str, types.Schema], required: Optional[List[str]] = None, description: str = "") -> types.Schema:
     kwargs = {
         "type": types.Type.OBJECT,
@@ -103,14 +113,15 @@ _FUNCTION_DECLARATION_MAP: Dict[str, types.FunctionDeclaration] = {
     "read_file": types.FunctionDeclaration(
         name="read_file",
         description=(
-            "Membaca isi berkas text/kode (seperti .py, .js, .json, .yaml, .log) atau mengumpankan berkas media native (seperti .png, .jpg, .webp) ke model. "
-            "Gunakan start_line dan end_line secara spesifik untuk berkas besar agar menghemat kapasitas token. Wajib dipanggil sebelum menganalisis isi berkas."
+            "Reads the content of text/code files (e.g., .py, .js, .json, .yaml, .log) or passes media files (e.g., .png, .jpg, .webp) to the model for visual analysis. "
+            "Must be called before analyzing, modifying, or discussing file contents. "
+            "For large files, use start_line and end_line to read only the relevant parts and save tokens."
         ),
         parameters=_object_schema(
             properties={
-                "file_path": _string_schema("Path absolut berkas atau relatif terhadap working directory saat ini."),
-                "start_line": _integer_schema("Baris awal pembacaan (1-indexed). Gunakan ini untuk partial read berkas besar.", minimum=1),
-                "end_line": _integer_schema("Baris akhir inklusif pembacaan (1-indexed). Gunakan ini untuk partial read berkas besar.", minimum=1),
+                "file_path": _string_schema("Absolute file path or relative to the current working directory."),
+                "start_line": _integer_schema("Starting line for reading (1-indexed). Combine with end_line to read a specific range in large files.", minimum=1),
+                "end_line": _integer_schema("Ending line for reading, inclusive (1-indexed). Combine with start_line to read a specific range in large files.", minimum=1),
             },
             required=["file_path"],
         ),
@@ -118,33 +129,39 @@ _FUNCTION_DECLARATION_MAP: Dict[str, types.FunctionDeclaration] = {
     "terminal": types.FunctionDeclaration(
         name="terminal",
         description=(
-            "Menjalankan perintah shell/CLI pada sistem operasi host lokal (seperti git, python, pip, ls, run tests, dll.). "
-            "Gunakan untuk interaksi sistem, navigasi direktori, instalasi package, dan eksekusi skrip."
+            "Executes shell/CLI commands on the local host operating system (e.g., git, python, pip, ls, pytest, etc.). "
+            "Use for system operations such as package installation, script execution, directory structure viewing, or running tests. "
+            "Use the cwd parameter to specify the working directory instead of relying on cd commands."
         ),
         parameters=_object_schema(
             properties={
-                "command": _string_schema("Perintah shell yang akan dieksekusi."),
-                "timeout_sec": _integer_schema("Batas waktu eksekusi dalam detik (default 45, maksimal 300).", minimum=1, maximum=300),
-                "cwd": _string_schema("Working directory opsional untuk perintah ini (relatif atau absolut)."),
+                "command": _string_schema("Shell command to be executed."),
+                "timeout_sec": _integer_schema("Execution timeout in seconds (maximum 300). Increase for long-running commands like installation or builds.", minimum=1, maximum=300),
+                "cwd": _string_schema("Working directory for this command (relative or absolute). Use this instead of cd commands."),
             },
             required=["command"],
         ),
     ),
     "send_files": types.FunctionDeclaration(
         name="send_files",
-        description="Mengirim berkas fisik dari komputer host ke pengguna di Discord. Gunakan hanya jika pengguna secara eksplisit meminta pengiriman berkas atau jika Anda selesai memodifikasi/membuat berkas untuk mereka.",
+        description="Sends physical files from the host computer to the user on Discord. Use only if the user explicitly requests file delivery or if you have finished modifying/creating files for them.",
         parameters=_object_schema(
-            properties={"file_paths": _string_array_schema("Daftar path berkas di host yang ingin dikirim ke user.")},
+            properties={"file_paths": _string_array_schema("List of file paths on the host to send to the user.")},
             required=["file_paths"],
         ),
     ),
     "manage_mcp_servers": types.FunctionDeclaration(
         name="manage_mcp_servers",
-        description="Mengelola plugin eksternal Model Context Protocol (MCP) dengan mendaftarkan (add), menghapus (remove), merestart, atau melihat daftar server MCP.",
+        description=(
+            "Manages MCP (Model Context Protocol) servers — external plugins that extend the model's capabilities. "
+            "Use 'list' to view active servers, 'add' to register a new server, "
+            "'remove' to unregister one, and 'restart' to reload a misbehaving server. "
+            "Call this tool when the user asks to add, remove, or inspect external plugins or tools."
+        ),
         parameters=_object_schema(
             properties={
-                "action": _string_schema("Aksi pengelolaan MCP.", enum=["add", "remove", "list", "restart"]),
-                "payload": _string_schema("JSON konfigurasi server MCP (wajib berisi 'name' dan salah satu dari 'command' atau 'url' untuk aksi add)."),
+                "action": _string_schema("The action to perform.", enum=["add", "remove", "list", "restart"]),
+                "payload": _string_schema("JSON string of the server configuration (required for 'add'). Must include 'name' and either 'command' (for stdio) or 'url' (for SSE/HTTP). Not required for 'list', 'remove', or 'restart'."),
             },
             required=["action"],
         ),
@@ -152,15 +169,16 @@ _FUNCTION_DECLARATION_MAP: Dict[str, types.FunctionDeclaration] = {
     "write_file": types.FunctionDeclaration(
         name="write_file",
         description=(
-            "Menulis atau menambahkan konten text ke sebuah berkas di workspace. "
-            "Gunakan mode 'overwrite' untuk mengganti seluruh isi berkas, atau 'append' untuk menambahkan ke akhir berkas. "
-            "Path relatif diselesaikan terhadap direktori workspace terminal. Gunakan ini untuk menulis ke note.md atau berkas text lainnya."
+            "Writes or appends text content to a file. "
+            "Use mode 'overwrite' to create a new file or replace its entire contents, "
+            "or 'append' to add content to the end of an existing file. "
+            "Relative paths are resolved against the workspace directory."
         ),
         parameters=_object_schema(
             properties={
-                "file_path": _string_schema("Path berkas tujuan (relatif terhadap workspace atau absolut)."),
-                "content": _string_schema("Konten text yang akan ditulis ke berkas."),
-                "mode": _string_schema("Mode penulisan: 'overwrite' (default) mengganti seluruh isi, 'append' menambahkan ke akhir.", enum=["overwrite", "append"]),
+                "file_path": _string_schema("Destination file path (relative to the workspace or absolute)."),
+                "content": _string_schema("Text content to write to the file."),
+                "mode": _string_schema("Write mode: 'overwrite' (default) replaces all content or creates the file, 'append' adds content to the end of an existing file.", enum=["overwrite", "append"]),
             },
             required=["file_path", "content"],
         ),
@@ -168,14 +186,32 @@ _FUNCTION_DECLARATION_MAP: Dict[str, types.FunctionDeclaration] = {
     "memory_worker": types.FunctionDeclaration(
         name="memory_worker",
         description=(
-            "Sub-agent Memory Worker yang memiliki akses CRUD dan pencarian semantik ke database Long-Term Memory (LTM). "
-            "Gunakan untuk menambah, mencari, mengupdate, menghapus, atau melihat memori/media yang tersimpan di database."
+            "Stores, retrieves, or manages long-term memory about the user, their preferences, important facts, or context from previous conversations. "
+            "Use to persist information that should be retained across sessions (e.g. name, preferences, habits, active projects). "
+            "Also use to look up previously stored information before answering questions that require historical context."
         ),
         parameters=_object_schema(
             properties={
-                "input": _string_schema("Perintah atau pertanyaan yang jelas dan spesifik untuk diproses oleh Memory Worker.")
+                "input": _string_schema("A clear natural-language instruction for the Memory Worker. Examples: 'Save that the user prefers concise answers', 'Find the user\\'s language preference', 'Delete memory about project X'.")
             },
             required=["input"],
+        ),
+    ),
+    "web_search": types.FunctionDeclaration(
+        name="web_search",
+        description=(
+            "Searches for up-to-date information, news, documentation, or references on the internet in real time. "
+            "Use when the model's knowledge may be outdated or when the user needs current data. "
+            "Not needed for general questions already covered by the model's training knowledge."
+        ),
+        parameters=_object_schema(
+            properties={
+                "query": _string_schema("Keywords or a question to search for on the web. Use specific queries for more relevant results."),
+                "search_depth": _string_schema("Search depth: 'basic' for fast results, 'advanced' for a more thorough analysis with richer context.", enum=["basic", "advanced"]),
+                "max_results": _integer_schema("Maximum number of results to return (range 1-10).", minimum=1, maximum=10),
+                "include_images": _boolean_schema("Set to True if the search requires visual references. Images found will be available for the model to analyze."),
+            },
+            required=["query"],
         ),
     ),
 }

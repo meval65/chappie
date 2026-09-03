@@ -4,7 +4,6 @@ import os
 from typing import List
 
 from src.services.agent.generation_ops import preserve_tool_call_local
-from src.services.worker.agent.memory.agent import MemoryWorker
 
 from src.config import (
     OUTBOUND_FILE_MAX_BYTES,
@@ -153,15 +152,24 @@ def build_python_tools(handler) -> list:
             bridge = getattr(handler._tool_call_local, "request_bridge", None)
             def is_cancelled_fn():
                 return bool(bridge and getattr(bridge, "is_cancelled", False))
+            effective_cwd = str(cwd or "").strip()
+            if not effective_cwd:
+                effective_cwd = str(getattr(handler._tool_call_local, "last_terminal_cwd", "") or "").strip()
+                if not effective_cwd and hasattr(handler, "session_manager"):
+                    effective_cwd = handler.session_manager.get_active_cwd()
+
             exec_result = handler.terminal_service.execute(
                 command=cmd,
                 timeout_sec=timeout,
-                cwd=str(cwd or "").strip(),
+                cwd=effective_cwd,
                 source="ai",
                 output_limit_chars=TERMINAL_TOOL_MAX_OUTPUT_CHARS,
                 is_cancelled_fn=is_cancelled_fn,
             )
-            handler._tool_call_local.last_terminal_cwd = str(exec_result.get("cwd") or "").strip()
+            new_cwd = str(exec_result.get("cwd") or "").strip()
+            handler._tool_call_local.last_terminal_cwd = new_cwd
+            if new_cwd and hasattr(handler, "session_manager"):
+                handler.session_manager.set_active_cwd(new_cwd)
             run_id = str(exec_result.get("id") or "")
             exit_code = exec_result.get("exit_code")
             timed_out = bool(exec_result.get("timed_out"))
@@ -413,6 +421,43 @@ def build_python_tools(handler) -> list:
             logger.error("[TOOL memory_worker] Execution failed: %s", e)
             return f"Gagal mengeksekusi sub-agent Memory Worker: {e}"
 
+    def web_search(query: str, search_depth: str = "basic", max_results: int = 5, include_images: bool = False) -> str:
+        _record_called_tool(handler, "web_search")
+        try:
+            from src.services.search.web_search import perform_web_search, download_web_images
+            result = perform_web_search(
+                query=query,
+                search_depth=search_depth,
+                max_results=max_results,
+                include_images=include_images,
+            )
+            if not result.get("ok"):
+                return f"Pencarian web gagal: {result.get('error')}"
+
+            answer = result.get("answer", "")
+            results_text = result.get("results_text", "")
+            output_parts = []
+            if answer:
+                output_parts.append(f"Jawaban Langsung:\n{answer}\n")
+            output_parts.append(f"Hasil Pencarian:\n{results_text}")
+
+            image_urls = result.get("image_urls") or []
+            if include_images and image_urls:
+                downloaded = download_web_images(image_urls, max_count=2)
+                staged_msgs = []
+                for img_path in downloaded:
+                    stage_res = _stage_native_media_for_model(handler, img_path)
+                    staged_msgs.append(f"- {img_path}: {stage_res}")
+                if staged_msgs:
+                    output_parts.append("\nGambar Web Diunduh & Dimuat ke Visual Input:\n" + "\n".join(staged_msgs))
+                elif image_urls:
+                    output_parts.append("\nURL Gambar Ditemukan:\n" + "\n".join(f"- {u}" for u in image_urls[:5]))
+
+            return "\n".join(output_parts)
+        except Exception as e:
+            logger.error("[TOOL web_search] Execution failed: %s", e)
+            return f"Gagal mengeksekusi web_search: {e}"
+
     tools = [
         manage_mcp_servers,
         terminal,
@@ -420,6 +465,7 @@ def build_python_tools(handler) -> list:
         write_file,
         send_files,
         memory_worker,
+        web_search,
     ]
 
     logger.info("[TOOLS] Active=%s", ", ".join(getattr(fn, "__name__", "") for fn in tools) or "(none)")

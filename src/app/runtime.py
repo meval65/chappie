@@ -411,7 +411,8 @@ async def _build_user_profile_context(bot, message: discord.Message) -> Optional
             avatar_dir = os.path.join(AI_WORKSPACE_DIR, "inbox", "media", "images")
             os.makedirs(avatar_dir, exist_ok=True)
             avatar_path = os.path.join(avatar_dir, f"avatar_{user.id}.png")
-            await avatar.save(avatar_path)
+            if not os.path.exists(avatar_path):
+                await avatar.save(avatar_path)
         except Exception as e:
             logger.warning("Failed to download user avatar: %s", e)
             avatar_path = "Tidak ada avatar"
